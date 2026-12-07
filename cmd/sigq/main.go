@@ -9,6 +9,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"database/sql"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"github.com/jessevdk/go-flags"
 
 	"sigq/internal/sigkey"
+	"sigq/internal/sqlcipher"
 	"sigq/internal/sqldb"
 )
 
@@ -81,6 +83,41 @@ type versionCmd struct{}
 
 var start = time.Now()
 
+// Command output goes here; runStable points them at buffers.
+var stdout, stderr io.Writer = os.Stdout, os.Stderr
+
+const runTries = 3
+
+// runStable runs run with buffered output and writes that output to stdout
+// and stderr only if the database at path did not change during the run and
+// no page failed its HMAC check. Otherwise it runs again, at most runTries
+// times. Signal may write or checkpoint at any time; the pure-Go backend
+// reads db.sqlite directly, so a run that overlaps a write can see pages that
+// do not belong together.
+func runStable(path string, stdout, stderr io.Writer, run func(o, e io.Writer) error) error {
+	for range runTries {
+		var o, e bytes.Buffer
+		before, serr := sqldb.TakeStamp(path)
+		err := run(&o, &e)
+		if serr == nil {
+			after, aerr := sqldb.TakeStamp(path)
+			_, pageErr := errors.AsType[*sqlcipher.PageError](err)
+			if aerr == nil && (!before.Equal(after) || pageErr) {
+				log.Printf("database changed during the run; retrying")
+				continue
+			}
+		}
+		if _, werr := o.WriteTo(stdout); werr != nil {
+			return werr
+		}
+		if _, werr := e.WriteTo(stderr); werr != nil {
+			return werr
+		}
+		return err
+	}
+	return errors.New("the database kept changing while reading (Signal is writing); try again")
+}
+
 func main() {
 	opts.Dir = defaultDir()
 	log.SetFlags(0)
@@ -93,7 +130,11 @@ func main() {
 		if cmd == nil {
 			return nil
 		}
-		err := cmd.Execute(args)
+		err := runStable(filepath.Join(opts.Dir, "sql", "db.sqlite"), os.Stdout, os.Stderr, func(o, e io.Writer) error {
+			stdout, stderr = o, e
+			defer closeStore()
+			return cmd.Execute(args)
+		})
 		log.Printf("total: %v", time.Since(start).Round(time.Millisecond))
 		return err
 	}
@@ -112,8 +153,7 @@ func main() {
 	}
 	// flags.Default prints the error.
 	if _, err := p.Parse(); err != nil {
-		var fe *flags.Error
-		if errors.As(err, &fe) {
+		if fe, ok := errors.AsType[*flags.Error](err); ok {
 			if fe.Type == flags.ErrHelp {
 				os.Exit(0)
 			}
@@ -212,7 +252,18 @@ func open() (*store, error) {
 		s.names[ourID] = "Ik"
 	}
 	log.Printf("open+key: %v", time.Since(start).Round(time.Millisecond))
+	opened = s
 	return s, nil
+}
+
+// opened is the store of the current run, closed by closeStore.
+var opened *store
+
+func closeStore() {
+	if opened != nil {
+		opened.db.Close() //nolint:errcheck
+		opened = nil
+	}
 }
 
 // selectChats returns the chats whose name contains filter (case-insensitive)
@@ -308,18 +359,21 @@ func (s *store) query(where string, args []any, orderCol, order string, limit in
 
 func printMsgs(ms []msg, withChat bool) error {
 	if opts.JSON {
-		return json.NewEncoder(os.Stdout).Encode(ms)
+		return json.NewEncoder(stdout).Encode(ms)
 	}
 	for _, m := range ms {
 		body := strings.ReplaceAll(m.Body, "\n", " ⏎ ")
 		if withChat {
-			fmt.Printf("%s [%s] %s: %s\n", m.Time, m.Chat, m.Sender, body)
+			body = "[" + m.Chat + "] " + m.Sender + ": " + body
 		} else {
-			fmt.Printf("%s %s: %s\n", m.Time, m.Sender, body)
+			body = m.Sender + ": " + body
+		}
+		if _, err := fmt.Fprintf(stdout, "%s %s\n", m.Time, body); err != nil {
+			return err
 		}
 	}
-	fmt.Fprintf(os.Stderr, "(%d berichten)\n", len(ms))
-	return nil
+	_, err := fmt.Fprintf(stderr, "(%d berichten)\n", len(ms))
+	return err
 }
 
 // Execute lists chats by last activity.
@@ -344,10 +398,12 @@ func (c *chatsCmd) Execute([]string) error {
 		for _, c := range cs {
 			out = append(out, row{fmtActive(c.ActiveAt), c.Type, c.Name, c.ID})
 		}
-		return json.NewEncoder(os.Stdout).Encode(out)
+		return json.NewEncoder(stdout).Encode(out)
 	}
 	for _, c := range cs {
-		fmt.Printf("%s\t%s\t%s\t%s\n", fmtActive(c.ActiveAt), c.Type, c.Name, c.ID)
+		if _, err := fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", fmtActive(c.ActiveAt), c.Type, c.Name, c.ID); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -382,8 +438,8 @@ func (versionCmd) Execute([]string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("SQLite %s, SQLCipher %s\n", v, c)
-	return nil
+	_, err = fmt.Fprintf(stdout, "SQLite %s, SQLCipher %s\n", v, c)
+	return err
 }
 
 // runMessages implements read (text == "") and search.

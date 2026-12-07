@@ -9,17 +9,17 @@ import (
 	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/sha512"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
-	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
+	"testing"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/vfs/readervfs"
-	"path/filepath"
-	"testing"
 
 	"sigq/internal/sigkey"
 )

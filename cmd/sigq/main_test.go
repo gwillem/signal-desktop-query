@@ -1,9 +1,16 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"sigq/internal/sqlcipher"
 )
 
 func TestParseWhen(t *testing.T) {
@@ -108,5 +115,51 @@ func TestBuildWhere(t *testing.T) {
 	// Story replies are excluded across all chats too.
 	if where, _ := buildWhere("", "", 0, 0); !strings.Contains(where, "storyId IS NULL") || strings.Contains(where, "conversationId") {
 		t.Errorf("global: %s", where)
+	}
+}
+
+func TestRunStable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.sqlite")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	touch := func(n int) {
+		if err := os.WriteFile(path, bytes.Repeat([]byte("y"), n), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		changes  int // attempts that change the file
+		pageErrs int // attempts that return a PageError
+		wantRuns int
+		wantOut  string
+		wantErr  bool
+	}{
+		{"stable", 0, 0, 1, "out 1\n", false},
+		{"changed once", 1, 0, 2, "out 2\n", false},
+		{"page error once", 0, 1, 2, "out 2\n", false},
+		{"always changing", 99, 0, 3, "", true},
+	} {
+		runs := 0
+		var stdout, stderr bytes.Buffer
+		err := runStable(path, &stdout, &stderr, func(o, e io.Writer) error {
+			runs++
+			fmt.Fprintf(o, "out %d\n", runs) //nolint:errcheck // bytes.Buffer
+			fmt.Fprintf(e, "err %d\n", runs) //nolint:errcheck // bytes.Buffer
+			if runs <= tc.changes {
+				touch(runs + 1)
+			}
+			if runs <= tc.pageErrs {
+				return &sqlcipher.PageError{Pgno: 7}
+			}
+			return nil
+		})
+		if (err != nil) != tc.wantErr || runs != tc.wantRuns || stdout.String() != tc.wantOut {
+			t.Errorf("%s: err=%v runs=%d out=%q", tc.name, err, runs, stdout.String())
+		}
+		if !tc.wantErr && stderr.String() != fmt.Sprintf("err %d\n", runs) {
+			t.Errorf("%s: stderr %q: only the last attempt's output may be printed", tc.name, stderr.String())
+		}
 	}
 }

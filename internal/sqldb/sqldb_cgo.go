@@ -1,3 +1,8 @@
+//go:build cgo && !purego
+
+// Package sqldb opens a Signal Desktop database. This file is the cgo
+// backend (mattn/go-sqlite3 linked against SQLCipher); sqldb_purego.go is
+// the pure-Go one.
 package sqldb
 
 /*
@@ -34,14 +39,11 @@ import "C"
 import (
 	"database/sql"
 	"fmt"
-	"regexp"
 	"strings"
 	"unsafe"
 
 	_ "github.com/mattn/go-sqlite3"
 )
-
-var hexKeyRE = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 // Open opens path with a raw 256-bit key (64 hex chars). With a raw key,
 // SQLCipher skips PBKDF2, so opening costs no key derivation.

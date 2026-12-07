@@ -1,5 +1,5 @@
 bin/
 .build/
-testdata/
+/testdata/
 go.cloud.mod
 go.cloud.sum

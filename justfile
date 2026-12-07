@@ -23,6 +23,48 @@ ldflags   := "-extldflags=-Wl,-rpath," + sqlcipher + "/lib"
 build: check-sqlcipher deps
     go build -tags "{{tags}}" -ldflags "{{ldflags}}" -o bin/sigq ./cmd/sigq
 
+# Build bin/sigq-purego: no cgo, no SQLCipher needed
+build-purego:
+    CGO_ENABLED=0 go build -o bin/sigq-purego ./cmd/sigq
+
+# Compare cgo and pure-Go output on the same database. Real DB: just parity "$HOME/Library/Application Support/Signal" ""
+parity dir="testdata/Signal" password="test-keychain-password": build build-purego
+    #!/usr/bin/env bash
+    set -uo pipefail
+    dir="{{dir}}"; pw="{{password}}"
+    out=$(mktemp -d)
+    # Chat names: from the DB itself, so the list works on real data too.
+    mapfile -t chats < <(./bin/sigq --dir "$dir" --password "$pw" chats -n 3 | cut -f3)
+    cmds=(
+      "chats" "chats -n 20" "chats --since 2w" "chats --until 2025-01-01 -n 50" "chats a"
+      "search de" "search de -n 500" "search factuur --since 52w" "search xyzzy" "search de --until 2025-06-01 -n 100"
+      "--json search de -n 20" "--json chats -n 10"
+    )
+    for c in "${chats[@]}"; do
+      cmds+=("read --chat=$c -n 200" "read --chat=$c --since 30d" "read --chat=$c --since 2025-01-01 --until 2025-03-01" "search de --chat=$c")
+    done
+    fail=0
+    for i in "${!cmds[@]}"; do
+      read -ra args <<< "${cmds[$i]}"
+      # Chat names may contain spaces: rejoin everything after --chat=.
+      if [[ "${cmds[$i]}" == *--chat=* ]]; then
+        pre="${cmds[$i]%%--chat=*}"; rest="${cmds[$i]#*--chat=}"
+        name="${rest%% -*}"; tail="${rest#"$name"}"
+        read -ra a1 <<< "$pre"; read -ra a2 <<< "$tail"
+        args=("${a1[@]}" "--chat=$name" "${a2[@]}")
+      fi
+      ./bin/sigq        --dir "$dir" --password "$pw" "${args[@]}" > "$out/cgo.$i" 2>&1; echo "exit $?" >> "$out/cgo.$i"
+      ./bin/sigq-purego --dir "$dir" --password "$pw" "${args[@]}" > "$out/pure.$i" 2>&1; echo "exit $?" >> "$out/pure.$i"
+      grep -q '^exit 0$' "$out/cgo.$i" || { echo "FAIL ${args[*]}: $(head -1 "$out/cgo.$i")"; fail=1; continue; }
+      if cmp -s "$out/cgo.$i" "$out/pure.$i"; then
+        echo "ok   ($(($(wc -l < "$out/cgo.$i") - 1)) lines) ${args[*]}"
+      else
+        echo "DIFF ${args[*]}"; diff "$out/cgo.$i" "$out/pure.$i" | head -5; fail=1
+      fi
+    done
+    rm -rf "$out"
+    exit $fail
+
 # Build the synthetic test-data generator
 gen: check-sqlcipher deps
     go build -tags "{{tags}}" -ldflags "{{ldflags}}" -o bin/gen ./cmd/gen

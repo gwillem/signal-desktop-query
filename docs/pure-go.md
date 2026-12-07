@@ -1,6 +1,6 @@
 # Pure-Go (non-cgo) sigq: specification
 
-Status: spec, scope B (no full-text search). The current build uses cgo + Homebrew's SQLCipher (`internal/sqldb`).
+Status: spec, scope B (no full-text search). Phase 1 done. The current build uses cgo + Homebrew's SQLCipher (`internal/sqldb`).
 This adds a second backend that needs no C toolchain and no system library, so `CGO_ENABLED=0 go build ./cmd/sigq`
 gives one static binary per platform.
 
@@ -16,7 +16,7 @@ Signal Desktop 7.x on macOS, running; ~300 MB `db.sqlite`, ~100k messages, a few
 | Page 1 header after decryption | page size 4096, write/read version 2/2 (WAL), reserve 80, schema format 4, UTF-8 |
 | `messages_fts` uses `signal_tokenizer` | Yes. Out of scope (scope B), see §8 |
 | ncruces + `readervfs` + a decrypting `SizeReaderAt`, `CGO_ENABLED=0` | Works: ncruces v0.38.2 (SQLite 3.54.1, needs Go 1.26). `PRAGMA quick_check` = ok |
-| WAL while Signal runs | Always 0 bytes: 804 samples over 3 min (every 0.2 s), and after each write `db.sqlite` and `db.sqlite-wal` have the same mtime. Signal appears to checkpoint with TRUNCATE right after each write. Only a few writes were observed. |
+| WAL while Signal runs | Usually 0 bytes (804 samples over 3 min), but at other times one committed transaction (6 frames) stayed uncheckpointed for minutes while Signal was idle (checkpoint seq 3010). That last transaction is often the newest message, so the WAL must be replayed. |
 
 Spike timings (pure Go, no page cache in the reader, M-series Mac):
 
@@ -32,7 +32,7 @@ The full scan is as fast as cgo, so full-text search is not needed for speed at 
 
 - **F1.** Same CLI and output as the cgo build for `chats`, `read`, `search` and `version`, with all options. Only `version` output may differ.
 - **F2.** Uses the key from `internal/sigkey` (unchanged).
-- **F3.** Sees every transaction Signal Desktop has checkpointed into `db.sqlite`. Frames still in `db.sqlite-wal` are not replayed (§5); sigq waits for them to be checkpointed, else warns.
+- **F3.** Sees every transaction Signal Desktop has committed at open time, including frames still in `db.sqlite-wal` (§5).
 - **F4.** Never writes, locks or creates files in Signal's directory (no `-shm`, no checkpoints, no journal).
 - **N1.** `CGO_ENABLED=0 go build ./cmd/sigq` works for darwin/arm64, darwin/amd64 and linux/amd64.
 - **N2.** On the real database: open + key < 50 ms, `read --chat X --since 7d` < 50 ms, full-history `search` < 1 s.
@@ -45,7 +45,7 @@ Out of scope: writing, re-keying, cipher settings other than SQLCipher 4 default
 ## 3. Packages and interfaces
 
 ```
-internal/sqlcipher/   pure Go, no SQLite import. Page decryption.
+internal/sqlcipher/   pure Go, no SQLite import. Page decryption + WAL replay.
 internal/sqldb/       Open(path, key string, readOnly bool) (*sql.DB, error); Versions(*sql.DB) (sqlite, cipher string, err error)
   stamp.go            no build tag: Stamp/TakeStamp (§5), used by cmd/sigq with both backends
   sqldb_cgo.go        build tag: cgo && !purego   (current code, unchanged behaviour)
@@ -56,18 +56,18 @@ cmd/sigq/             buffers command output and retries on a changed Stamp (§5
 `internal/sqlcipher`:
 
 ```go
-// Open reads the salt, derives the HMAC key and checks page 1. It ignores
-// path+"-wal" (see §5). It never writes.
+// Open reads the salt, derives the HMAC key and checks page 1. It reads
+// path+"-wal" if present and serves its committed frames (§5). It never writes.
 func Open(path string, key []byte) (*Reader, error)
 
 // Reader serves the plaintext database, as SQLite would see it without
 // encryption and without a WAL. It implements ioutil.SizeReaderAt.
 func (r *Reader) ReadAt(p []byte, off int64) (int, error) // any offset and length; plaintext page 1 has bytes 18-19 = 1
-func (r *Reader) Size() (int64, error)                    // main file size
+func (r *Reader) Size() (int64, error)                    // dbPages * 4096 (§5)
 func (r *Reader) Close() error
 
 var ErrWrongKey = errors.New("wrong key or unsupported cipher settings") // page 1 HMAC fails at Open
-type PageError struct{ Pgno uint32 }                                    // HMAC failure on a later page
+type PageError struct{ Pgno uint32; Frame int }                         // HMAC failure on a later page or WAL frame (Frame = -1 for the main file)
 ```
 
 `sqldb_purego.go`: `Open` calls `sqlcipher.Open`, registers the reader with `readervfs.Create(uniqueName, r)`, and opens
@@ -85,10 +85,26 @@ cannot write; `cmd/gen` keeps using cgo). `Versions` returns `cipher = "pure-go"
 - At Open: page 1 must pass the HMAC check and decrypt to page size 4096 (bytes 16–17) and reserve 80 (byte 20). Otherwise `ErrWrongKey`.
 - No page cache in the reader. SQLite's page cache (sigq sets `cache_size = -65536`) is enough, as the spike showed.
 
-## 5. WAL and a running Signal
+## 5. WAL replay and a running Signal
 
-Signal checkpoints with TRUNCATE right after each write (§1), so `db.sqlite-wal` is almost always empty. sigq does not
-replay WAL frames.
+SQLCipher computes WAL frame checksums over the **encrypted** page, so a VFS that decrypts in `ReadAt` while SQLite
+reads the WAL itself would fail the checksums and lose committed data. The reader applies the WAL itself and hides it
+from SQLite (page 1 says "legacy", §4):
+
+1. Read `db.sqlite-wal` into memory at Open if it exists and is at least 32 bytes; refuse one over 256 MB with a clear
+   error. Header (big-endian): magic `0x377f0682` or `0x377f0683` (checksums little / big endian), version 3007000,
+   page size (must be 4096), checkpoint seq, salt1, salt2, checksum-1, checksum-2. If the header checksum (over the
+   first 24 bytes) fails, there is no valid WAL: use the main file only.
+2. Frames: 24-byte header (pgno, nTruncate = db size in pages after a commit or 0, salt1, salt2, checksum-1,
+   checksum-2) + 4096-byte encrypted page. A frame is valid if its salts equal the header's and the running checksum
+   (SQLite's `walChecksumBytes`, seeded with the header checksum, over the frame header's first 8 bytes and then the
+   encrypted page) matches. Stop at the first invalid frame.
+3. Keep frames up to and including the last valid commit frame (`nTruncate > 0`). `map[pgno]frameOffset`, last frame
+   wins, ignoring pgno > nTruncate. `dbPages = nTruncate` of that commit, else main file size / 4096.
+4. `ReadAt` of page `n`: if `n` is in the map, decrypt that frame's page (HMAC with pgno `n`; failure →
+   `*PageError{Pgno: n, Frame: i}`), else read the main file. Pages beyond the main file and not in the map are zeros
+   (SQLite only reads them if `dbPages` says they exist, which then means they are in the map).
+5. Page 1 may come from the WAL too; the salt for key derivation always comes from the main file.
 
 ```go
 // Stamp records size and mtime of path and path+"-wal".
@@ -97,18 +113,11 @@ func TakeStamp(path string) (Stamp, error)
 func (s Stamp) Equal(o Stamp) bool
 ```
 
-1. **Before** (purego `Open` only; the cgo backend reads the WAL itself): if `db.sqlite-wal` exists and is not empty, wait 100 ms and check again, at most 3 times. If it is still
-   not empty, go on with the main file only and print to stderr:
-   `sigq: Signal has uncheckpointed writes; the newest messages may be missing`.
-2. **During/after** (`cmd/sigq`, both backends): `TakeStamp` before Open and again after the command.
-   If anything changed, or a `*sqlcipher.PageError` occurred, discard the output and run the command again (at most 3
-   times), then fail with "Signal kept writing; try again". A checkpoint rewrites pages of `db.sqlite` in place, so pages
-   read during one can each pass the HMAC check and still not belong together; this check catches that.
-
-To make step 2 possible, commands buffer their output and print only after the check passes.
-
-Not done, possibly later: replaying committed WAL frames (SQLCipher's WAL checksums cover the encrypted page, so the
-reader would apply frames itself: header and frame checksum validation, salts, last commit frame, `map[pgno]frame`).
+Consistency (`cmd/sigq`, both backends): `TakeStamp` before Open and again after the command. If anything changed, or
+a `*sqlcipher.PageError` occurred, discard the output and run the command again (at most 3 times), then fail with
+"Signal kept writing; try again". A checkpoint rewrites pages of `db.sqlite` in place, so pages read during one can
+each pass the HMAC check and still not belong together; this check catches that. Commands buffer their output and
+print only after the check passes.
 
 ## 6. Test fixtures and tests
 
@@ -117,28 +126,32 @@ Fixtures are made once with the cgo build (`cmd/gen`) and checked in under `inte
 | Fixture | How |
 |---|---|
 | `plain.db` | `gen --messages 300 --convos 10`, checkpointed, no WAL |
+| `wal-committed.db` + `-wal` | `gen --keep-wal`: `wal_autocheckpoint=0`, write more rows, copy both files while the connection is open |
+| `wal-tail.db` + `-wal` | as above, plus an uncommitted transaction whose frames are already in the WAL when copied |
+| `wal-stale.db` + `-wal` | a WAL after a reset: valid header, followed by frames with the previous salts |
 
 Tests that must exist and pass with `CGO_ENABLED=0` (written before the code, from this spec):
 
 - **T1** `plain.db`: Open succeeds; plaintext page 1 starts with `SQLite format 3\0`, page size 4096, reserve 80, bytes 18–19 = 1; `Size` = file size.
 - **T2** wrong key → `ErrWrongKey`; truncated file (< 4096 bytes) → error, no panic.
-- **T3** flip one byte in page 1 → `ErrWrongKey`; flip one byte in page 5 → reading page 5 gives `*PageError{Pgno: 5}`, never data.
+- **T3** flip one byte in page 1 → `ErrWrongKey`; flip one byte in page 5 → reading page 5 gives `*PageError{Pgno: 5, Frame: -1}`; flip one byte in the encrypted page of a committed WAL frame → that frame fails the WAL checksum, so replay stops before it (the commit is dropped, never wrong data).
 - **T4** `ReadAt` with arbitrary offsets and lengths (0..100, 100..4196, across page boundaries) equals the same slice of the full plaintext.
 - **T5** through `sqldb.Open` (purego): `PRAGMA integrity_check` = `ok`; row counts of `messages` and `conversations` equal the cgo backend's on the same fixture.
-- **T6** a non-empty `-wal` next to `plain.db` that stays → the run completes with the main file's data and the stderr warning; a `-wal` that is truncated during the wait → no warning. A main file whose mtime changes during a run → the command runs again.
+- **T6** WAL fixtures: `wal-committed` shows the rows written after the last checkpoint (same counts as the cgo backend); `wal-tail` does not show the uncommitted rows; `wal-stale` equals the main file alone; a WAL with a bad header checksum is ignored. `runStable`: a database whose stamp changes during a run → the command runs again.
 - **T7** no file is created or changed in the fixture directory (compare names, sizes and mtimes before and after).
 - **T8** fuzz `ReadAt` on random page bytes: no panic.
 - **Parity** `just parity`: run a fixed list of 20 `sigq` commands with both binaries against a fixture made by `just testdata`, and `diff` the output. Must be empty.
 
 ## 7. Phases
 
-Each phase is one PR. `just build` stays cgo until phase 3.
+Each phase is one PR. `just build` stays cgo until phase 4.
 
 | # | Deliverable | Done when |
 |---|---|---|
-| 1 | `internal/sqlcipher`, `sqldb` split by build tag, WAL guard (§5), `just build-purego`, `just parity`, fixture `plain.db` | T1–T8 pass with `CGO_ENABLED=0`; `just parity` empty on `just testdata` |
-| 2 | Real-database check | `just parity` with `--dir` pointing at the real data dir, Signal running, 20 commands: empty diff, no HMAC errors, N2 timings met |
-| 3 | Default switch + release | `just build` = pure Go; cgo behind `-tags cgo_sqlcipher`; GoReleaser for darwin arm64/amd64 and linux amd64 |
+| 1 | `internal/sqlcipher` without WAL, `sqldb` split by build tag, stamps + retry in `cmd/sigq`, `just build-purego`, `just parity`, fixture `plain.db`. Interim: a non-empty WAL gives a stderr warning | T1–T5, T7, T8 pass with `CGO_ENABLED=0`; `just parity` empty on `just testdata` |
+| 2 | WAL replay (§5), `gen --keep-wal`, WAL fixtures; remove the interim warning | T3 (WAL part) and T6 pass; `just parity` empty on a test DB with an open WAL |
+| 3 | Real-database check | `just parity` on the real data dir, Signal running, 24 commands: empty diff, no HMAC errors, N2 timings met |
+| 4 | Default switch + release | `just build` = pure Go; cgo behind `-tags cgo_sqlcipher`; GoReleaser for darwin arm64/amd64 and linux amd64 |
 
 ## 8. Later: full-text search
 
@@ -151,6 +164,5 @@ words, NFD, drop U+0300–U+036F, lowercase, plus URL splitting. Not done now: t
 
 - **Signal changes cipher settings.** Open checks page 1 and fails with `ErrWrongKey`; the error text should name both causes.
 - **Signal writes during a query** (see §5). A run takes milliseconds.
-- **Signal stops checkpointing right away** (crash, long transaction, new version): sigq warns and misses the newest messages; WAL replay (§5) would then be needed.
 - **ncruces needs Go 1.26.** Pinned at v0.38.2.
 - **Long messages** (> ~2 KB, full text in an encrypted attachment) stay out of scope, same as the cgo backend.
