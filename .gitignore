@@ -1,0 +1,5 @@
+bin/
+.build/
+testdata/
+go.cloud.mod
+go.cloud.sum
