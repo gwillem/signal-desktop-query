@@ -314,8 +314,8 @@ func TestTamperPage5(t *testing.T) {
 				if !errors.As(err, &pe) {
 					t.Fatalf("err = %v, want *PageError", err)
 				}
-				if pe.Pgno != 5 {
-					t.Fatalf("Pgno = %d, want 5", pe.Pgno)
+				if pe.Pgno != 5 || pe.Frame != -1 {
+					t.Fatalf("PageError = %+v, want Pgno 5, Frame -1", *pe)
 				}
 			}
 

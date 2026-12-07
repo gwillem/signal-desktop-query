@@ -5,6 +5,7 @@ package main
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -41,6 +42,7 @@ func main() {
 		Messages int    `long:"messages" default:"1000000" description:"number of messages"`
 		Convos   int    `long:"convos" default:"400" description:"number of conversations"`
 		Password string `long:"password" default:"test-keychain-password" description:"simulated 'Signal Safe Storage' keychain password"`
+		WALMsgs  int    `long:"wal-messages" description:"after the checkpoint, write this many more messages without checkpointing and save copies with a live WAL in <dir>/wal-committed and <dir>/wal-tail"`
 	}
 	if _, err := flags.Parse(&o); err != nil {
 		os.Exit(2)
@@ -156,6 +158,9 @@ func main() {
 	must(err)
 	_, err = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	must(err)
+	if o.WALMsgs > 0 {
+		walSnapshots(db, *dir, convs[0].id, o.WALMsgs, now)
+	}
 	must(db.Close())
 	st, err := os.Stat(dbPath)
 	must(err)
@@ -166,4 +171,49 @@ func must(err error) {
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+// walSnapshots writes n messages that stay in the WAL and copies the database
+// with its live WAL to dir/wal-committed. Then it starts a transaction large
+// enough to spill uncommitted frames into the WAL, copies that state to
+// dir/wal-tail and rolls back. Both copies hold nMsg+n committed messages.
+func walSnapshots(db *sql.DB, dir, convID string, n int, now int64) {
+	for _, q := range []string{`PRAGMA wal_autocheckpoint = 0`, `PRAGMA cache_size = 10`} {
+		_, err := db.Exec(q)
+		must(err)
+	}
+	insert := func(tx *sql.Tx, prefix string, count int) {
+		st, err := tx.Prepare(`INSERT INTO messages (id, json, sent_at, received_at, conversationId, type, body, sourceServiceId, isStory, storyId, timestamp, schemaVersion) VALUES (?,'{}',?,?,?,'incoming',?,'sid-0001',0,NULL,?,14)`)
+		must(err)
+		for i := range count {
+			ts := now + int64(i)
+			_, err := st.Exec(fmt.Sprintf("%s-%07d", prefix, i), ts, ts, convID, prefix+" "+strings.Repeat("z", 1000), ts)
+			must(err)
+		}
+	}
+	tx, err := db.Begin()
+	must(err)
+	insert(tx, "walmsg", n)
+	must(tx.Commit())
+	snapshot(dir, "wal-committed")
+
+	tx, err = db.Begin()
+	must(err)
+	insert(tx, "tailmsg", 300) // far more than cache_size pages: frames spill into the WAL
+	snapshot(dir, "wal-tail")
+	must(tx.Rollback())
+}
+
+// snapshot copies config.json, db.sqlite and db.sqlite-wal to dir/name.
+func snapshot(dir, name string) {
+	dst := filepath.Join(dir, name)
+	must(os.MkdirAll(filepath.Join(dst, "sql"), 0o755))
+	for _, f := range []string{"config.json", "sql/db.sqlite", "sql/db.sqlite-wal"} {
+		b, err := os.ReadFile(filepath.Join(dir, f))
+		must(err)
+		must(os.WriteFile(filepath.Join(dst, f), b, 0o600))
+	}
+	st, err := os.Stat(filepath.Join(dst, "sql/db.sqlite-wal"))
+	must(err)
+	fmt.Printf("wrote %s (WAL %d bytes)\n", dst, st.Size())
 }

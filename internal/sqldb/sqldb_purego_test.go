@@ -5,6 +5,7 @@ package sqldb
 import (
 	"bytes"
 	"database/sql"
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,12 +14,11 @@ import (
 	"time"
 )
 
-// No t.Parallel in this file: the WAL tests swap os.Stderr.
+// No t.Parallel in this file: TestPuregoWAL swaps os.Stderr.
 
 const (
 	pgFixture = "../sqlcipher/testdata/plain.db"
 	pgKeyFile = "../sqlcipher/testdata/plain.key"
-	pgWarning = "sigq: Signal has uncheckpointed writes; the newest messages may be missing"
 )
 
 func pgKey(t *testing.T) string {
@@ -210,108 +210,126 @@ func TestPuregoNoWrites(t *testing.T) {
 	}
 }
 
-// pgWarmUp opens the fixture once so driver start-up does not count toward
-// the WAL wait timings.
-func pgWarmUp(t *testing.T) {
+const (
+	pgWALCommitted = "../sqlcipher/testdata/wal-committed.db"
+	pgWALTail      = "../sqlcipher/testdata/wal-tail.db"
+	pgWALKeyFile   = "../sqlcipher/testdata/wal.key"
+)
+
+// pgWALChecksum is SQLite's walChecksumBytes.
+func pgWALChecksum(bigEndian bool, b []byte, s1, s2 uint32) (uint32, uint32) {
+	order := binary.ByteOrder(binary.LittleEndian)
+	if bigEndian {
+		order = binary.BigEndian
+	}
+	for i := 0; i+8 <= len(b); i += 8 {
+		s1 += order.Uint32(b[i:]) + s2
+		s2 += order.Uint32(b[i+4:]) + s1
+	}
+	return s1, s2
+}
+
+func pgReadFile(t *testing.T, p string) []byte {
 	t.Helper()
-	db, err := Open(pgFixture, pgKey(t), true)
+	b, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pgCounts(t, db)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	return b
 }
 
-// T6 (purego part): a -wal that stays non-empty.
-func TestPuregoWALStays(t *testing.T) {
-	pgWarmUp(t)
-	p := pgCopyFixture(t)
-	wal := bytes.Repeat([]byte{0x5a}, 32+24+4096)
-	if err := os.WriteFile(p+"-wal", wal, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var elapsed time.Duration
-	stderr := pgCaptureStderr(t, func() {
-		start := time.Now()
-		db, err := Open(p, pgKey(t), true)
-		if err != nil {
-			t.Errorf("Open: %v", err)
-			return
-		}
-		defer db.Close() //nolint:errcheck
-		// The main file's data is served.
-		m, c := pgCounts(t, db)
-		elapsed = time.Since(start)
-		if m != 300 || c != 10 {
-			t.Errorf("messages = %d, conversations = %d; want 300, 10", m, c)
-		}
-	})
-
-	// Spec §5: wait 100 ms and recheck, at most 3 times.
-	if elapsed < 250*time.Millisecond {
-		t.Errorf("Open + query took %v, want >= ~300 ms of waiting", elapsed)
-	}
-	if n := strings.Count(stderr, pgWarning); n != 1 {
-		t.Errorf("warning printed %d times; stderr = %q", n, stderr)
-	}
-	st, err := os.Stat(p + "-wal")
+// T6 through sqldb.Open: committed WAL frames are replayed, uncommitted, stale
+// and badly headed ones are not, and a non-empty WAL gives no warning.
+func TestPuregoWAL(t *testing.T) {
+	b, err := os.ReadFile(pgWALKeyFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Size() != int64(len(wal)) {
-		t.Errorf("-wal size changed: %d -> %d", len(wal), st.Size())
-	}
-}
+	key := strings.TrimSpace(string(b))
 
-// T6 (purego part): a -wal that is truncated while Open waits, an empty -wal
-// and no -wal at all give no warning.
-func TestPuregoWALNoWarning(t *testing.T) {
-	pgWarmUp(t)
 	for _, tc := range []struct {
-		name     string
-		wal      []byte // nil: no -wal file
-		truncate bool   // truncate the -wal to 0 bytes after 150 ms
+		name            string
+		db              string
+		wal             func(t *testing.T) []byte
+		messages, extra int // extra: rows with id 'walmsg-%'
 	}{
-		{"truncated during wait", bytes.Repeat([]byte{0x5a}, 32+24+4096), true},
-		{"empty", []byte{}, false},
-		{"absent", nil, false},
+		{"committed", pgWALCommitted, func(t *testing.T) []byte { return pgReadFile(t, pgWALCommitted+"-wal") }, 350, 50},
+		{"uncommitted tail", pgWALTail, func(t *testing.T) []byte { return pgReadFile(t, pgWALTail+"-wal") }, 350, 50},
+		{"stale salts", pgWALCommitted, func(t *testing.T) []byte {
+			w := pgReadFile(t, pgWALCommitted+"-wal")
+			binary.BigEndian.PutUint32(w[16:], binary.BigEndian.Uint32(w[16:])+1)
+			s1, s2 := pgWALChecksum(binary.BigEndian.Uint32(w)&1 == 1, w[:24], 0, 0)
+			binary.BigEndian.PutUint32(w[24:], s1)
+			binary.BigEndian.PutUint32(w[28:], s2)
+			return w
+		}, 300, 0},
+		{"bad header checksum", pgWALCommitted, func(t *testing.T) []byte {
+			w := pgReadFile(t, pgWALCommitted+"-wal")
+			w[29] ^= 0x01
+			return w
+		}, 300, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := pgCopyFixture(t)
-			if tc.wal != nil {
-				if err := os.WriteFile(p+"-wal", tc.wal, 0o600); err != nil {
-					t.Fatal(err)
-				}
+			p := filepath.Join(t.TempDir(), "db.sqlite")
+			if err := os.WriteFile(p, pgReadFile(t, tc.db), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			done := make(chan error, 1)
-			if tc.truncate {
-				go func() {
-					time.Sleep(150 * time.Millisecond)
-					done <- os.Truncate(p+"-wal", 0)
-				}()
-			} else {
-				done <- nil
+			wal := tc.wal(t)
+			if err := os.WriteFile(p+"-wal", wal, 0o600); err != nil {
+				t.Fatal(err)
 			}
 
 			stderr := pgCaptureStderr(t, func() {
-				db, err := Open(p, pgKey(t), true)
+				db, err := Open(p, key, true)
 				if err != nil {
 					t.Errorf("Open: %v", err)
 					return
 				}
 				defer db.Close() //nolint:errcheck
-				if m, c := pgCounts(t, db); m != 300 || c != 10 {
-					t.Errorf("messages = %d, conversations = %d; want 300, 10", m, c)
+
+				var ic string
+				if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&ic); err != nil {
+					t.Fatal(err)
+				}
+				if ic != "ok" {
+					t.Errorf("integrity_check = %q", ic)
+				}
+				m, c := pgCounts(t, db)
+				if m != tc.messages || c != 10 {
+					t.Errorf("messages = %d, conversations = %d; want %d, 10", m, c, tc.messages)
+				}
+				var walmsg, walBody, tail int
+				if err := db.QueryRow(`SELECT
+					(SELECT COUNT(*) FROM messages WHERE id LIKE 'walmsg-%'),
+					(SELECT COUNT(*) FROM messages WHERE body LIKE 'walmsg %'),
+					(SELECT COUNT(*) FROM messages WHERE id LIKE 'tailmsg%' OR body LIKE 'tailmsg%')`).Scan(&walmsg, &walBody, &tail); err != nil {
+					t.Fatal(err)
+				}
+				if walmsg != tc.extra || walBody != tc.extra {
+					t.Errorf("walmsg rows: %d by id, %d by body; want %d", walmsg, walBody, tc.extra)
+				}
+				if tail != 0 {
+					t.Errorf("%d uncommitted tailmsg rows visible", tail)
 				}
 			})
-			if err := <-done; err != nil {
+			if stderr != "" {
+				t.Errorf("unexpected stderr: %q", stderr)
+			}
+
+			// F4: nothing created or changed next to the database.
+			ents, err := os.ReadDir(filepath.Dir(p))
+			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(stderr, pgWarning) {
-				t.Errorf("unexpected warning; stderr = %q", stderr)
+			if len(ents) != 2 {
+				var names []string
+				for _, e := range ents {
+					names = append(names, e.Name())
+				}
+				t.Errorf("dir holds %v, want db.sqlite and db.sqlite-wal", names)
+			}
+			if !bytes.Equal(pgReadFile(t, p+"-wal"), wal) {
+				t.Error("-wal changed")
 			}
 		})
 	}

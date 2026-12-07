@@ -1,6 +1,6 @@
 # Pure-Go (non-cgo) sigq: specification
 
-Status: spec, scope B (no full-text search). Phase 1 done. The current build uses cgo + Homebrew's SQLCipher (`internal/sqldb`).
+Status: spec, scope B (no full-text search). Phases 1 and 2 done. The current build uses cgo + Homebrew's SQLCipher (`internal/sqldb`).
 This adds a second backend that needs no C toolchain and no system library, so `CGO_ENABLED=0 go build ./cmd/sigq`
 gives one static binary per platform.
 
@@ -60,8 +60,8 @@ cmd/sigq/             buffers command output and retries on a changed Stamp (§5
 // path+"-wal" if present and serves its committed frames (§5). It never writes.
 func Open(path string, key []byte) (*Reader, error)
 
-// Reader serves the plaintext database, as SQLite would see it without
-// encryption and without a WAL. It implements ioutil.SizeReaderAt.
+// Reader serves the plaintext database with the committed WAL frames
+// applied; SQLite never sees the -wal file itself. It implements ioutil.SizeReaderAt.
 func (r *Reader) ReadAt(p []byte, off int64) (int, error) // any offset and length; plaintext page 1 has bytes 18-19 = 1
 func (r *Reader) Size() (int64, error)                    // dbPages * 4096 (§5)
 func (r *Reader) Close() error
@@ -128,13 +128,13 @@ Fixtures are made once with the cgo build (`cmd/gen`) and checked in under `inte
 | `plain.db` | `gen --messages 300 --convos 10`, checkpointed, no WAL |
 | `wal-committed.db` + `-wal` | `gen --keep-wal`: `wal_autocheckpoint=0`, write more rows, copy both files while the connection is open |
 | `wal-tail.db` + `-wal` | as above, plus an uncommitted transaction whose frames are already in the WAL when copied |
-| `wal-stale.db` + `-wal` | a WAL after a reset: valid header, followed by frames with the previous salts |
+| stale WAL (built in the test) | `wal-committed.db-wal` with salt1 changed and the header checksum recomputed: frames carry the previous salts |
 
 Tests that must exist and pass with `CGO_ENABLED=0` (written before the code, from this spec):
 
 - **T1** `plain.db`: Open succeeds; plaintext page 1 starts with `SQLite format 3\0`, page size 4096, reserve 80, bytes 18–19 = 1; `Size` = file size.
 - **T2** wrong key → `ErrWrongKey`; truncated file (< 4096 bytes) → error, no panic.
-- **T3** flip one byte in page 1 → `ErrWrongKey`; flip one byte in page 5 → reading page 5 gives `*PageError{Pgno: 5, Frame: -1}`; flip one byte in the encrypted page of a committed WAL frame → that frame fails the WAL checksum, so replay stops before it (the commit is dropped, never wrong data).
+- **T3** flip one byte in page 1 → `ErrWrongKey`; flip one byte in page 5 → reading page 5 gives `*PageError{Pgno: 5, Frame: -1}`; flip one byte in the encrypted page of a committed WAL frame → that frame fails the WAL checksum, so replay stops before it (the commit is dropped, never wrong data). A frame that passes the WAL checksum but fails its HMAC (only possible if someone recomputes the checksums after damaging it; SQLite never writes one) gives `*PageError{Pgno, Frame}`.
 - **T4** `ReadAt` with arbitrary offsets and lengths (0..100, 100..4196, across page boundaries) equals the same slice of the full plaintext.
 - **T5** through `sqldb.Open` (purego): `PRAGMA integrity_check` = `ok`; row counts of `messages` and `conversations` equal the cgo backend's on the same fixture.
 - **T6** WAL fixtures: `wal-committed` shows the rows written after the last checkpoint (same counts as the cgo backend); `wal-tail` does not show the uncommitted rows; `wal-stale` equals the main file alone; a WAL with a bad header checksum is ignored. `runStable`: a database whose stamp changes during a run → the command runs again.

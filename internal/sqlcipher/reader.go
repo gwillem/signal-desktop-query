@@ -1,7 +1,8 @@
 // Package sqlcipher reads a SQLCipher 4 database (default settings, as Signal
 // Desktop uses them) in pure Go. A Reader serves the plaintext database file,
-// so SQLite (e.g. through ncruces readervfs) can open it as an immutable,
-// unencrypted database. It never writes and ignores the -wal file.
+// with the committed frames of its -wal file applied, so SQLite (e.g. through
+// ncruces readervfs) can open it as an immutable, unencrypted database
+// without a WAL. It never writes.
 package sqlcipher
 
 import (
@@ -34,19 +35,25 @@ var ErrWrongKey = errors.New("cannot decrypt the database: wrong key or unsuppor
 // PageError reports a page whose HMAC does not match: the file is corrupt or
 // changed while it was read.
 type PageError struct {
-	Pgno uint32
+	Pgno  uint32
+	Frame int // WAL frame index, or -1 for the main file
 }
 
 func (e *PageError) Error() string {
+	if e.Frame >= 0 {
+		return fmt.Sprintf("page %d (WAL frame %d) failed the HMAC check (corrupt, or changed while reading)", e.Pgno, e.Frame)
+	}
 	return fmt.Sprintf("page %d failed the HMAC check (corrupt, or changed while reading)", e.Pgno)
 }
 
 // Reader serves the decrypted database. It implements ioutil.SizeReaderAt.
 // It is safe for concurrent use.
 type Reader struct {
-	f    *os.File
-	size int64
-	blk  cipher.Block
+	f         *os.File
+	mainPages uint32
+	size      int64
+	blk       cipher.Block
+	wal       *wal // nil without committed frames
 
 	mu  sync.Mutex // guards mac and buf
 	mac hash.Hash
@@ -94,7 +101,13 @@ func newReader(f *os.File, key []byte) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Reader{f: f, size: st.Size(), blk: blk, mac: hmac.New(sha512.New, hkey)}
+	r := &Reader{f: f, mainPages: uint32(st.Size() / pageSize), size: st.Size(), blk: blk, mac: hmac.New(sha512.New, hkey)}
+	if r.wal, err = readWAL(f.Name() + "-wal"); err != nil {
+		return nil, err
+	}
+	if r.wal != nil {
+		r.size = int64(r.wal.dbPages) * pageSize
+	}
 
 	p1 := make([]byte, pageSize)
 	if err := r.page(1, p1); err != nil {
@@ -113,8 +126,15 @@ func newReader(f *os.File, key []byte) (*Reader, error) {
 func (r *Reader) page(pgno uint32, dst []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	raw := r.buf[:]
-	if _, err := r.f.ReadAt(raw, int64(pgno-1)*pageSize); err != nil {
+	raw, frame := r.buf[:], -1
+	if fr, ok := r.wal.frame(pgno); ok {
+		raw, frame = r.wal.page(fr), fr
+	} else if pgno > r.mainPages {
+		// Only reachable when a WAL commit grew the database, and then every
+		// new page is in the WAL; serve zeros like SQLite would.
+		clear(dst)
+		return nil
+	} else if _, err := r.f.ReadAt(raw, int64(pgno-1)*pageSize); err != nil {
 		return err
 	}
 	off := 0
@@ -128,7 +148,7 @@ func (r *Reader) page(pgno uint32, dst []byte) error {
 	binary.LittleEndian.PutUint32(n[:], pgno)
 	r.mac.Write(n[:])
 	if !hmac.Equal(r.mac.Sum(nil), want) {
-		return &PageError{Pgno: pgno}
+		return &PageError{Pgno: pgno, Frame: frame}
 	}
 	cipher.NewCBCDecrypter(r.blk, iv).CryptBlocks(dst[off:dataEnd], raw[off:dataEnd])
 	clear(dst[dataEnd:])
