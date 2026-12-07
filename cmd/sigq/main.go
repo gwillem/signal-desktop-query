@@ -19,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -128,11 +127,12 @@ func defaultDir() string {
 	if d := os.Getenv("SIGNAL_DATA_DIR"); d != "" {
 		return d
 	}
-	h, _ := os.UserHomeDir()
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(h, "Library", "Application Support", "Signal")
+	// macOS: ~/Library/Application Support; Linux: $XDG_CONFIG_HOME or ~/.config.
+	d, err := os.UserConfigDir()
+	if err != nil {
+		return "Signal"
 	}
-	return filepath.Join(h, ".config", "Signal")
+	return filepath.Join(d, "Signal")
 }
 
 var whenRE = regexp.MustCompile(`^(\d+)([hdw])$`)
@@ -288,7 +288,7 @@ func (s *store) query(where string, args []any, orderCol, order string, limit in
 		return nil, err
 	}
 	defer rows.Close() //nolint:errcheck
-	var out []msg
+	out := []msg{}     // JSON [] instead of null when nothing matches
 	for rows.Next() {
 		var cid, typ, sid, body string
 		var ts int64
@@ -396,42 +396,51 @@ func runMessages(r rangeOpts, chat, text string) error {
 	if err != nil {
 		return err
 	}
-	where, qa, withChat := "1", []any{}, true
-	// Within one chat, filter and sort on received_at, which follows Signal's
-	// messages_conversation index. Across all chats, sent_at walks the global
-	// messages_receipt index newest-first, so a LIMIT stops the scan early
-	// instead of decrypting the whole table.
-	col := "sent_at"
+	var chatID string
 	if chat != "" {
 		c, err := s.findChat(chat)
 		if err != nil {
 			return err
 		}
-		where, qa, withChat, col = "conversationId = ? AND isStory = 0 AND storyId IS NULL", []any{c.ID}, false, "received_at"
+		chatID = c.ID
 	}
-	if from > 0 {
-		where += " AND " + col + " >= ?"
-		qa = append(qa, from)
-	}
-	if to > 0 {
-		where += " AND " + col + " < ?"
-		qa = append(qa, to)
-	}
+	where, qa := buildWhere(chatID, text, from, to)
 	order := "ASC"
-	if text != "" {
-		where += ` AND body LIKE ? ESCAPE '\'`
-		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(text)
-		qa = append(qa, "%"+esc+"%")
-		order = "DESC"
-	} else if r.Limit > 0 {
-		order = "DESC" // newest N, printed oldest first below
+	if text != "" || r.Limit > 0 {
+		order = "DESC" // newest first; read prints them oldest first below
 	}
-	ms, err := s.query(where, qa, col, order, r.Limit)
+	ms, err := s.query(where, qa, "sent_at", order, r.Limit)
 	if err != nil {
 		return err
 	}
 	if text == "" && order == "DESC" {
 		slices.Reverse(ms)
 	}
-	return printMsgs(ms, withChat)
+	return printMsgs(ms, chatID == "")
+}
+
+// buildWhere returns the WHERE clause and arguments for messages in chatID
+// (all chats if empty) whose body contains text, sent in [from, to).
+// It filters on sent_at: received_at is a counter in Signal Desktop, far off
+// for older messages. Across all chats, sent_at walks the messages_receipt
+// index newest-first, so a LIMIT stops the scan early.
+func buildWhere(chatID, text string, from, to int64) (string, []any) {
+	where, args := "isStory = 0 AND storyId IS NULL", []any{}
+	if chatID != "" {
+		where = "conversationId = ? AND " + where
+		args = append(args, chatID)
+	}
+	if from > 0 {
+		where += " AND sent_at >= ?"
+		args = append(args, from)
+	}
+	if to > 0 {
+		where += " AND sent_at < ?"
+		args = append(args, to)
+	}
+	if text != "" {
+		where += ` AND body LIKE ? ESCAPE '\'`
+		args = append(args, "%"+strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(text)+"%")
+	}
+	return where, args
 }

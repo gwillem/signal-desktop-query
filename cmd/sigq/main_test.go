@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -64,5 +65,48 @@ func TestSelectChats(t *testing.T) {
 	}
 	if convs[0].ID != "a" {
 		t.Error("selectChats must not reorder its input")
+	}
+}
+
+func TestFindChat(t *testing.T) {
+	s := &store{convs: []conv{
+		{ID: "1", Name: "Team Alpha"},
+		{ID: "2", Name: "Team Beta"},
+		{ID: "3", Name: "Team"},
+		{ID: "4", Name: "Bob"},
+	}}
+	for _, tc := range []struct{ in, want string }{
+		{"team", "3"},  // exact match wins over substrings
+		{"alpha", "1"}, // unique substring
+		{"4", "4"},     // conversation id
+	} {
+		c, err := s.findChat(tc.in)
+		if err != nil || c.ID != tc.want {
+			t.Errorf("%q: got %q, %v; want %q", tc.in, c.ID, err, tc.want)
+		}
+	}
+	for _, in := range []string{"eam ", "nobody"} {
+		if _, err := s.findChat(in); err == nil {
+			t.Errorf("%q: want error", in)
+		}
+	}
+}
+
+func TestBuildWhere(t *testing.T) {
+	where, args := buildWhere("conv-1", "50%", 100, 200)
+	if strings.Contains(where, "received_at") {
+		t.Errorf("received_at is a counter, not a time: %s", where)
+	}
+	for _, want := range []string{"conversationId = ?", "isStory = 0", "storyId IS NULL", "sent_at >= ?", "sent_at < ?", "body LIKE ?"} {
+		if !strings.Contains(where, want) {
+			t.Errorf("missing %q in %s", want, where)
+		}
+	}
+	if len(args) != 4 || args[0] != "conv-1" || args[3] != `%50\%%` {
+		t.Errorf("args: %#v", args)
+	}
+	// Story replies are excluded across all chats too.
+	if where, _ := buildWhere("", "", 0, 0); !strings.Contains(where, "storyId IS NULL") || strings.Contains(where, "conversationId") {
+		t.Errorf("global: %s", where)
 	}
 }

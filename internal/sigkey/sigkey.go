@@ -11,6 +11,7 @@
 package sigkey
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -23,11 +24,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
 
-// PBKDF2 with HMAC-SHA1 (stdlib only, so there are no extra dependencies).
+// PBKDF2SHA1 derives a key with PBKDF2-HMAC-SHA1 (stdlib only, so there are no extra dependencies).
 func PBKDF2SHA1(password, salt []byte, iter, keyLen int) []byte {
 	prf := hmac.New(sha1.New, password)
 	var out []byte
@@ -52,26 +54,56 @@ func PBKDF2SHA1(password, salt []byte, iter, keyLen int) []byte {
 	return out[:keyLen]
 }
 
+var (
+	iv       = []byte("                ") // 16 spaces, as Chromium OSCrypt uses
+	hexKeyRE = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
+
+func newCipher(password string, iter int) (cipher.Block, error) {
+	return aes.NewCipher(PBKDF2SHA1([]byte(password), []byte("saltysalt"), iter, 16))
+}
+
+// Decrypt unwraps an Electron safeStorage encryptedKey (hex) into the
+// 64-hex-character database key.
 func Decrypt(password, encryptedHex, prefix string, iter int) (string, error) {
 	raw, err := hex.DecodeString(encryptedHex)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("encryptedKey is not hex: %w", err)
 	}
 	if !strings.HasPrefix(string(raw), prefix) {
-		return "", fmt.Errorf("encryptedKey starts with %q, expected %q", raw[:3], prefix)
+		return "", fmt.Errorf("encryptedKey starts with %q, expected %q", raw[:min(len(prefix), len(raw))], prefix)
 	}
 	ct := raw[len(prefix):]
 	if len(ct) == 0 || len(ct)%16 != 0 {
 		return "", errors.New("bad ciphertext length")
 	}
-	blk, _ := aes.NewCipher(PBKDF2SHA1([]byte(password), []byte("saltysalt"), iter, 16))
+	blk, err := newCipher(password, iter)
+	if err != nil {
+		return "", err
+	}
 	pt := make([]byte, len(ct))
-	cipher.NewCBCDecrypter(blk, []byte(strings.Repeat(" ", 16))).CryptBlocks(pt, ct)
+	cipher.NewCBCDecrypter(blk, iv).CryptBlocks(pt, ct)
 	pad := int(pt[len(pt)-1])
-	if pad < 1 || pad > 16 {
+	if pad < 1 || pad > 16 || !bytes.Equal(pt[len(pt)-pad:], bytes.Repeat([]byte{byte(pad)}, pad)) {
 		return "", errors.New("wrong password (bad padding)")
 	}
-	return string(pt[:len(pt)-pad]), nil
+	key := string(pt[:len(pt)-pad])
+	if !hexKeyRE.MatchString(key) {
+		return "", errors.New("wrong password (key is not 64 hex characters)")
+	}
+	return key, nil
+}
+
+// Encrypt wraps key the way Signal Desktop does, the inverse of Decrypt.
+func Encrypt(password, key, prefix string, iter int) (string, error) {
+	blk, err := newCipher(password, iter)
+	if err != nil {
+		return "", err
+	}
+	pad := 16 - len(key)%16
+	pt := append([]byte(key), bytes.Repeat([]byte{byte(pad)}, pad)...)
+	cipher.NewCBCEncrypter(blk, iv).CryptBlocks(pt, pt)
+	return hex.EncodeToString(append([]byte(prefix), pt...)), nil
 }
 
 // Get returns the hex database key. password overrides the keychain lookup.
@@ -115,7 +147,10 @@ func Get(dataDir, password string) (string, error) {
 			}
 			return "", errors.New("could not decrypt the database key: wrong password?")
 		}
-		raw, _ := hex.DecodeString(cfg.EncryptedKey)
+		raw, err := hex.DecodeString(cfg.EncryptedKey)
+		if err != nil {
+			return "", fmt.Errorf("encryptedKey is not hex: %w", err)
+		}
 		if strings.HasPrefix(string(raw), "v10") {
 			return Decrypt("peanuts", cfg.EncryptedKey, "v10", 1)
 		}

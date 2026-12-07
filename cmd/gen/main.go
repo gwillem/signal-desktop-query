@@ -4,8 +4,6 @@
 package main
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -53,20 +51,13 @@ func main() {
 		log.Fatal(err)
 	}
 	keyBytes := make([]byte, 32)
-	rand.Read(keyBytes)
+	_, err := rand.Read(keyBytes)
+	must(err)
 	key := hex.EncodeToString(keyBytes)
 
-	// encryptedKey = "v10" + AES-128-CBC(PBKDF2-SHA1(pw, "saltysalt", 1003), iv=16 spaces, PKCS7(key))
-	dk := sigkey.PBKDF2SHA1([]byte(*password), []byte("saltysalt"), 1003, 16)
-	blk, _ := aes.NewCipher(dk)
-	pt := []byte(key)
-	pad := 16 - len(pt)%16
-	for range pad {
-		pt = append(pt, byte(pad))
-	}
-	ct := make([]byte, len(pt))
-	cipher.NewCBCEncrypter(blk, []byte(strings.Repeat(" ", 16))).CryptBlocks(ct, pt)
-	cfg, err := json.Marshal(map[string]any{"encryptedKey": hex.EncodeToString(append([]byte("v10"), ct...))})
+	enc, err := sigkey.Encrypt(*password, key, "v10", 1003)
+	must(err)
+	cfg, err := json.Marshal(map[string]any{"encryptedKey": enc})
 	must(err)
 	must(os.WriteFile(filepath.Join(*dir, "config.json"), cfg, 0o600))
 

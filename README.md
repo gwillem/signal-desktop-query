@@ -12,6 +12,8 @@ tables, indexes, STRICT tables and `->>`. **Not yet tested against a real Signal
 ```sh
 brew install sqlcipher just
 just            # -> bin/sigq
+just test
+just run chats --since 3d
 just install    # -> ~/bin/sigq
 ```
 
@@ -25,38 +27,41 @@ Choose "Always Allow".
 ## Usage
 
 ```
-sigq chats [filter]                              # chats, with time of the last message
-sigq read   -chat "Groep X" -since 7d            # all messages in a period (oldest first)
-sigq read   -chat "Groep X" -limit 100           # the 100 newest messages
-sigq search "factuur" [-chat X] [-since 90d]     # newest 50 hits (-limit N for more)
+sigq chats [filter] [--since 3d]                 # chats by last activity, newest first
+sigq read   --chat "Groep X" --since 7d          # all messages in a period (oldest first)
+sigq read   --chat "Groep X" --limit 100         # the 100 newest messages
+sigq search "factuur" [--chat X] [--since 90d]   # newest 50 hits (--limit N for more)
 sigq version                                     # linked SQLite / SQLCipher versions
 ```
 
-Times: `7d`, `12h`, `2w` or `2026-12-01`. Add `-json` for JSON output and `-timing` to show timings.
-`-chat` takes an exact name or a unique part of one. If several chats match, sigq lists them.
+Times: `7d`, `12h`, `2w` or `2026-12-01`. Short forms: `-c` chat, `-s` since, `-u` until, `-n` limit.
+Options for all commands: `--json` (`-j`), `--verbose` (`-v`, timings on stderr), `--dir`, `--password`.
+`sigq <command> -h` shows all options. Long options take two dashes.
+`--chat` takes an exact name or a unique part of one. If several chats match, sigq lists them.
+Times shown and filtered are `sent_at`; Signal's `received_at` is a counter and is far off for older messages.
 
-Environment: `SIGNAL_DATA_DIR` (default `~/Library/Application Support/Signal`); `SIGNAL_DB_KEY` (hex key, skips the keychain).
+Environment: `SIGNAL_DATA_DIR` (default `~/Library/Application Support/Signal`, Linux `$XDG_CONFIG_HOME/Signal`); `SIGNAL_DB_KEY` (hex key, skips the keychain).
 
 ## Claude Code
 
 Put `sigq` on your PATH and add to `~/.claude/CLAUDE.md`:
 
 ```
-For Signal questions, use the `sigq` CLI (chats / read / search; see `sigq` with no arguments).
-Run `sigq chats <name>` first to find the right chat, then `sigq read -chat ... -since ...`.
+For Signal questions, use the `sigq` CLI (chats / read / search; see `sigq -h`).
+Run `sigq chats <name>` first to find the right chat, then `sigq read --chat ... --since ...`.
 ```
 
 ## Measurements (2-vCPU Linux cloud VM, SQLite 3.54.1 / SQLCipher 4.21.0)
 
 | Query | Time |
 |---|---|
-| `read -chat X -since 7d` | ~6 ms |
+| `read --chat X --since 7d` | ~6 ms |
 | `search` across all chats, common word | ~30 ms |
 | `search` across all chats, rare word, past year | ~0.6 s |
 | `search` across all chats, rare word, all history (full scan of 1 GB) | ~2.8 s |
 
 Opening the database and getting the key takes about 5 ms. Within one chat, sigq uses Signal's
-`messages_conversation` index. Across all chats, it walks `messages_receipt` (sent_at) newest-first and stops at `-limit`.
+`messages_conversation` index. Across all chats, it walks `messages_receipt` (sent_at) newest-first and stops at `--limit`.
 
 ## How it works
 
