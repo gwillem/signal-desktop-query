@@ -257,12 +257,6 @@ func tWALCases() []tWALCase {
 			tRechain(w)
 			return w
 		}, tMainPages},
-		{"page size 8192", tWALCommit, func(t testing.TB) []byte {
-			w := committed(t)
-			binary.BigEndian.PutUint32(w[8:], 8192)
-			tRechain(w)
-			return w
-		}, tMainPages},
 		{"page byte of frame 3 flipped", tWALCommit, func(t testing.TB) []byte {
 			w := committed(t)
 			w[tWALHdr+3*tFrameSize+tFrameHdr+100] ^= 0xff

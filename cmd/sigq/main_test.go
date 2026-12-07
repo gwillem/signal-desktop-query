@@ -163,3 +163,36 @@ func TestRunStable(t *testing.T) {
 		}
 	}
 }
+
+// If the database cannot be stamped after a run (e.g. replaced while
+// reading), the output is not trusted: the command runs again.
+func TestRunStableStampFailsAfter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.sqlite")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	runs := 0
+	var stdout, stderr bytes.Buffer
+	err := runStable(path, &stdout, &stderr, func(o, e io.Writer) error {
+		runs++
+		switch runs {
+		case 1:
+			if err := os.Rename(path, path+".moved"); err != nil {
+				t.Fatal(err)
+			}
+		case 2:
+			if err := os.Rename(path+".moved", path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fmt.Fprintf(o, "out %d\n", runs) //nolint:errcheck // bytes.Buffer
+		return nil
+	})
+	if err != nil || runs < 2 || stdout.String() == "out 1\n" {
+		t.Errorf("err=%v runs=%d out=%q: want a retry after the failed stamp", err, runs, stdout.String())
+	}
+}

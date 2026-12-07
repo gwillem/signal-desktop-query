@@ -111,8 +111,9 @@ func newReader(f *os.File, key []byte) (*Reader, error) {
 
 	p1 := make([]byte, pageSize)
 	if err := r.page(1, p1); err != nil {
-		if _, ok := errors.AsType[*PageError](err); ok {
-			return nil, ErrWrongKey
+		if pe, ok := errors.AsType[*PageError](err); ok {
+			// Keep the PageError: a run that overlapped a checkpoint is retried.
+			return nil, fmt.Errorf("%w (%w)", ErrWrongKey, pe)
 		}
 		return nil, err
 	}
@@ -129,12 +130,12 @@ func (r *Reader) page(pgno uint32, dst []byte) error {
 	raw, frame := r.buf[:], -1
 	if fr, ok := r.wal.frame(pgno); ok {
 		raw, frame = r.wal.page(fr), fr
-	} else if pgno > r.mainPages {
-		// Only reachable when a WAL commit grew the database, and then every
-		// new page is in the WAL; serve zeros like SQLite would.
-		clear(dst)
-		return nil
 	} else if _, err := r.f.ReadAt(raw, int64(pgno-1)*pageSize); err != nil {
+		// A short read (the file shrank, or a page past its end that is not
+		// in the WAL) must not reach SQLite: ncruces would serve zeros.
+		if errors.Is(err, io.EOF) {
+			return &PageError{Pgno: pgno, Frame: -1}
+		}
 		return err
 	}
 	off := 0

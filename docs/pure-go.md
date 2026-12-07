@@ -33,7 +33,7 @@ The full scan is as fast as cgo, so full-text search is not needed for speed at 
 - **F1.** Same CLI and output as the cgo build for `chats`, `read`, `search` and `version`, with all options. Only `version` output may differ.
 - **F2.** Uses the key from `internal/sigkey` (unchanged).
 - **F3.** Sees every transaction Signal Desktop has committed at open time, including frames still in `db.sqlite-wal` (§5).
-- **F4.** Never writes, locks or creates files in Signal's directory (no `-shm`, no checkpoints, no journal).
+- **F4.** Never writes, locks or creates files in Signal's directory (no `-shm`, no checkpoints, no journal). The cgo backend does not meet this: with a WAL, SQLite opens (and if missing creates) `db.sqlite-shm` read-write and takes shm locks even with `mode=ro`; `readonly_shm=1` fails without an existing `-shm`, and `immutable=1` ignores the WAL. Accepted until cgo is removed (phase 4).
 - **N1.** `CGO_ENABLED=0 go build ./cmd/sigq` works for darwin/arm64, darwin/amd64 and linux/amd64.
 - **N2.** On the real database: open + key < 50 ms, `read --chat X --since 7d` < 50 ms, full-history `search` < 1 s.
 - **N3.** Every page's HMAC is checked in constant time. A failing page is an error, never returned data. There is no option to skip the check.

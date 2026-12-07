@@ -78,3 +78,30 @@ func TestStamp(t *testing.T) {
 		})
 	}
 }
+
+// A file written in the last few milliseconds may be written again within the
+// same mtime tick on coarse filesystems; TakeStamp waits that out.
+func TestTakeStampWaitsForFreshWrites(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "db.sqlite")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	if _, err := TakeStamp(p); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(t0); d < 15*time.Millisecond {
+		t.Errorf("fresh file: TakeStamp took %v, want it to wait", d)
+	}
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	t0 = time.Now()
+	if _, err := TakeStamp(p); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(t0); d > 10*time.Millisecond {
+		t.Errorf("old file: TakeStamp took %v, want no wait", d)
+	}
+}

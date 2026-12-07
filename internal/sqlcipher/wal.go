@@ -48,19 +48,24 @@ func readWAL(path string) (*wal, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseWAL(data), nil
+	if len(data) > maxWAL { // grew after the Stat
+		return nil, fmt.Errorf("%s is over %d MB; refusing it", path, maxWAL>>20)
+	}
+	return parseWAL(data)
 }
 
 // parseWAL validates the header and frames as SQLite does (salts and the
-// running checksum) and keeps the frames up to the last commit.
-func parseWAL(data []byte) *wal {
+// running checksum) and keeps the frames up to the last commit. It returns
+// nil if there is no valid WAL. Like SQLite, it refuses a WAL whose header
+// checksum is valid but whose version or page size it does not support.
+func parseWAL(data []byte) (*wal, error) {
 	if len(data) < walHeaderLen {
-		return nil
+		return nil, nil
 	}
 	be := binary.BigEndian
 	magic := be.Uint32(data[0:4])
-	if (magic != walMagicLE && magic != walMagicBE) || be.Uint32(data[4:8]) != walVersion || be.Uint32(data[8:12]) != pageSize {
-		return nil
+	if magic != walMagicLE && magic != walMagicBE {
+		return nil, nil
 	}
 	var order binary.ByteOrder = binary.LittleEndian
 	if magic == walMagicBE {
@@ -68,7 +73,10 @@ func parseWAL(data []byte) *wal {
 	}
 	s1, s2 := walChecksum(order, 0, 0, data[:24])
 	if s1 != be.Uint32(data[24:28]) || s2 != be.Uint32(data[28:32]) {
-		return nil
+		return nil, nil
+	}
+	if v, ps := be.Uint32(data[4:8]), be.Uint32(data[8:12]); v != walVersion || ps != pageSize {
+		return nil, fmt.Errorf("unsupported WAL (version %d, page size %d)", v, ps)
 	}
 	salt := data[16:24]
 
@@ -93,14 +101,14 @@ func parseWAL(data []byte) *wal {
 		}
 	}
 	if w.dbPages == 0 {
-		return nil
+		return nil, nil
 	}
 	for p := range w.frames {
 		if p > w.dbPages {
 			delete(w.frames, p) // truncated away by a later commit
 		}
 	}
-	return w
+	return w, nil
 }
 
 // walChecksum is SQLite's walChecksumBytes: Fibonacci-weighted sums over

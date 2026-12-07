@@ -17,9 +17,27 @@ type Stamp struct {
 	mtime, walMtime time.Time
 }
 
+// freshWrite: on filesystems with coarse mtimes, a write within this long of
+// the previous one may leave the mtime unchanged.
+const freshWrite = 20 * time.Millisecond
+
 // TakeStamp returns the current Stamp of path and path+"-wal". A missing
-// -wal file counts as empty.
+// -wal file counts as empty. If either file was written less than
+// freshWrite ago, it waits that long and stamps again, so a further write in
+// the same mtime tick cannot go unnoticed.
 func TakeStamp(path string) (Stamp, error) {
+	s, err := takeStamp(path)
+	if err != nil {
+		return Stamp{}, err
+	}
+	if time.Since(s.mtime) < freshWrite || time.Since(s.walMtime) < freshWrite {
+		time.Sleep(freshWrite)
+		return takeStamp(path)
+	}
+	return s, nil
+}
+
+func takeStamp(path string) (Stamp, error) {
 	st, err := os.Stat(path)
 	if err != nil {
 		return Stamp{}, err

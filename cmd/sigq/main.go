@@ -102,7 +102,7 @@ func runStable(path string, stdout, stderr io.Writer, run func(o, e io.Writer) e
 		if serr == nil {
 			after, aerr := sqldb.TakeStamp(path)
 			_, pageErr := errors.AsType[*sqlcipher.PageError](err)
-			if aerr == nil && (!before.Equal(after) || pageErr) {
+			if aerr != nil || !before.Equal(after) || pageErr {
 				log.Printf("database changed during the run; retrying")
 				continue
 			}

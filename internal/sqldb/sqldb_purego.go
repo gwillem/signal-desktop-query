@@ -7,12 +7,13 @@ package sqldb
 
 import (
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync/atomic"
 
-	_ "github.com/ncruces/go-sqlite3/driver" // registers "sqlite3"
+	"github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/vfs/readervfs"
 
 	"sigq/internal/sqlcipher"
@@ -38,16 +39,19 @@ func Open(path, key string, readOnly bool) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	// readervfs names are global; give each Open its own. The reader stays
-	// registered for the process lifetime: a sigq run opens at most a few.
+	// readervfs names are global; give each Open its own.
 	name := fmt.Sprintf("sigq-%d.db", vfsSeq.Add(1))
 	readervfs.Create(name, r)
-	db, err := sql.Open("sqlite3", "file:"+name+"?vfs=reader")
+	c, err := (&driver.SQLite{}).OpenConnector("file:" + name + "?vfs=reader")
 	if err != nil {
 		readervfs.Delete(name)
 		r.Close() //nolint:errcheck
 		return nil, err
 	}
+	db := sql.OpenDB(closingConnector{c, func() error {
+		readervfs.Delete(name)
+		return r.Close()
+	}})
 	db.SetMaxOpenConns(1)
 	if err := db.Ping(); err != nil {
 		db.Close() //nolint:errcheck
@@ -55,6 +59,15 @@ func Open(path, key string, readOnly bool) (*sql.DB, error) {
 	}
 	return db, nil
 }
+
+// closingConnector releases the reader and its readervfs entry when the
+// *sql.DB is closed (database/sql calls Close on a connector that has one).
+type closingConnector struct {
+	sqldriver.Connector
+	close func() error
+}
+
+func (c closingConnector) Close() error { return c.close() }
 
 // Versions returns the SQLite version and "pure-go" as the cipher.
 func Versions(db *sql.DB) (sqlite, cipher string, err error) {
