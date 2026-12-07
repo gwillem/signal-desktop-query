@@ -1,159 +1,156 @@
-# Pure-Go (non-cgo) sigq: requirements and plan
+# Pure-Go (non-cgo) sigq: specification
 
-Status: plan. The current build uses cgo + Homebrew's SQLCipher (`internal/sqldb`). This document describes a second
-backend that needs no C toolchain and no system library, so `go build` (and `go install`) yields one static binary.
+Status: spec, scope B (no full-text search). The current build uses cgo + Homebrew's SQLCipher (`internal/sqldb`).
+This adds a second backend that needs no C toolchain and no system library, so `CGO_ENABLED=0 go build ./cmd/sigq`
+gives one static binary per platform.
 
-## 1. Why
+## 1. Facts checked on the real database (2026-12-07)
 
-- One binary per platform (`GOOS=darwin GOARCH=arm64 go build`), no `brew install sqlcipher`, no linker tricks.
-- Cross-compiling and releasing (e.g. GoReleaser) becomes trivial.
-- Signal's own full-text index (`messages_fts`) becomes usable without linking Rust: the tokenizer can be written in Go (see §6).
+Signal Desktop 7.x on macOS, running; ~300 MB `db.sqlite`, ~100k messages, a few thousand conversations.
+
+| Assumption | Result |
+|---|---|
+| SQLCipher 4 defaults: page 4096, reserve 80, HMAC-SHA512, PBKDF2-HMAC-SHA512 for the HMAC key | Confirmed (`PRAGMA cipher_settings` and an independent Go check) |
+| HMAC over `data ‖ IV ‖ uint32_le(pgno)` | Confirmed: all ~80k pages pass with little-endian, page 1 fails with big-endian |
+| Raw key `x'<64 hex>'`, salt = first 16 bytes of the file | Confirmed |
+| Page 1 header after decryption | page size 4096, write/read version 2/2 (WAL), reserve 80, schema format 4, UTF-8 |
+| `messages_fts` uses `signal_tokenizer` | Yes. Out of scope (scope B), see §8 |
+| ncruces + `readervfs` + a decrypting `SizeReaderAt`, `CGO_ENABLED=0` | Works: ncruces v0.38.2 (SQLite 3.54.1, needs Go 1.26). `PRAGMA quick_check` = ok |
+| WAL while Signal runs | Always 0 bytes: 804 samples over 3 min (every 0.2 s), and after each write `db.sqlite` and `db.sqlite-wal` have the same mtime. Signal appears to checkpoint with TRUNCATE right after each write. Only a few writes were observed. |
+
+Spike timings (pure Go, no page cache in the reader, M-series Mac):
+
+| Query | pure Go | cgo |
+|---|---|---|
+| decrypt + HMAC every page (~300 MB) | 0.69 s | n/a |
+| messages of one chat, last 7 days | 15 ms | ~6 ms |
+| `body LIKE '%factuur%'` over all messages (full scan) | 231 ms | ~200 ms |
+
+The full scan is as fast as cgo, so full-text search is not needed for speed at this database size.
 
 ## 2. Requirements
 
-### Functional
-- F1. Same CLI and output as the cgo build (`chats`, `read`, `search`, `version`, `-json`, `-timing`). No user-visible difference apart from `version`.
-- F2. Opens the Signal Desktop database read-only, with the key that `internal/sigkey` returns (unchanged).
-- F3. Sees messages that are still only in the WAL (`db.sqlite-wal`), i.e. everything Signal Desktop has committed, while Signal is running.
-- F4. Full-text search through Signal's `messages_fts` (FTS5, `signal_tokenizer`), with `LIKE` as a fallback.
-- F5. Never writes to, locks or modifies Signal's files (no `-shm` writes, no checkpoints).
+- **F1.** Same CLI and output as the cgo build for `chats`, `read`, `search` and `version`, with all options. Only `version` output may differ.
+- **F2.** Uses the key from `internal/sigkey` (unchanged).
+- **F3.** Sees every transaction Signal Desktop has checkpointed into `db.sqlite`. Frames still in `db.sqlite-wal` are not replayed (§5); sigq waits for them to be checkpointed, else warns.
+- **F4.** Never writes, locks or creates files in Signal's directory (no `-shm`, no checkpoints, no journal).
+- **N1.** `CGO_ENABLED=0 go build ./cmd/sigq` works for darwin/arm64, darwin/amd64 and linux/amd64.
+- **N2.** On the real database: open + key < 50 ms, `read --chat X --since 7d` < 50 ms, full-history `search` < 1 s.
+- **N3.** Every page's HMAC is checked in constant time. A failing page is an error, never returned data. There is no option to skip the check.
+- **N4.** Crypto only from the Go standard library (`crypto/aes`, `crypto/cipher`, `crypto/hmac`, `crypto/sha512`, `crypto/pbkdf2`).
+- **N5.** The cgo backend stays available behind a build tag until phase 3 passes.
 
-### Non-functional
-- N1. `CGO_ENABLED=0 go build ./cmd/sigq` works on darwin/arm64, darwin/amd64 and linux/amd64.
-- N2. Speed: `read -chat X -since 7d` < 50 ms; FTS search across all history < 300 ms; open + key < 50 ms (on an M-series Mac, 1 GB database).
-- N3. Correctness: on the synthetic test DB and on a real DB, results match the cgo backend exactly (parity tests).
-- N4. Security: the key and decrypted pages stay in memory only. Every page's HMAC is checked, and a page that fails is an error, never "best effort" data.
-- N5. Crypto only from the Go standard library (`crypto/aes`, `crypto/cipher`, `crypto/hmac`, `crypto/sha512`, `crypto/pbkdf2` (Go ≥ 1.24)).
-- N6. The cgo backend stays available until the pure-Go backend has passed parity on real data.
+Out of scope: writing, re-keying, cipher settings other than SQLCipher 4 defaults, Windows, full-text search via `messages_fts`.
 
-### Out of scope
-- Writing to the database, re-keying, SQLCipher 3 or other cipher settings than SQLCipher 4 defaults (Signal uses those).
-- Windows (would need DPAPI in `sigkey`; possible later without cgo via `golang.org/x/sys/windows`).
-
-## 3. Building blocks
-
-| Need | Choice | Notes |
-|---|---|---|
-| SQLite without cgo | `github.com/ncruces/go-sqlite3` | SQLite compiled to Wasm and translated to Go. Current SQLite (STRICT, `->>`). Its `go.mod` requires **Go 1.26**. |
-| Read-only DB from Go | `ncruces/go-sqlite3/vfs/readervfs` | Serves any `io.ReaderAt` (`ioutil.SizeReaderAt`) as an **immutable** database. No locks, no `-shm`, no journal. |
-| SQLCipher decryption | own package `internal/sqlcipher` | ~300 lines: page decryption + WAL overlay, behind a `SizeReaderAt`. |
-| FTS5 + custom tokenizer | `ncruces/go-sqlite3/ext/fts5` | `fts5.RegisterCustom(db, func(api){ api.CreateTokenizer("signal_tokenizer", …) })`. |
-| Tokenizer pieces | `golang.org/x/text/unicode/norm` (NFD), `github.com/rivo/uniseg` (UAX #29 words) | Both pure Go. |
-
-Rejected: `modernc.org/sqlite` (no hook for a decrypting VFS at page level, no custom FTS5 tokenizers from Go);
-a writable custom VFS that decrypts in `ReadAt` (breaks WAL handling, see §5).
-
-## 4. SQLCipher 4 page format (as Signal uses it)
-
-Taken from `sqlcipher/src/sqlcipher.c` (SQLCipher 4.21) and Signal's key handling:
-
-- Page size 4096. Reserve per page 80 bytes: IV (16) + HMAC-SHA512 (64).
-- **Salt:** the first 16 bytes of the file (page 1, bytes 0–15).
-- **Key:** Signal passes a raw key `x'<64 hex>'` → the 32 bytes are the AES-256 key directly (no PBKDF2 with 256,000 rounds).
-- **HMAC key:** `PBKDF2-HMAC-SHA512(encKey, salt XOR 0x3a (every byte), 2 iterations, 32 bytes)`.
-- **Per page** `n` (1-based), at file offset `(n-1)*4096`:
-  - Data: `page[off : 4096-80]` with `off = 16` for page 1, else `0`.
-  - IV: `page[4016 : 4032]`. HMAC: `page[4032 : 4096]`.
-  - Check: `HMAC-SHA512(hmacKey, data ‖ IV ‖ uint32_le(n)) == HMAC`, compared in constant time.
-  - Decrypt: AES-256-CBC(encKey, IV), no padding.
-  - Plaintext page: for page 1, `"SQLite format 3\x00"` + decrypted data. Then the decrypted data, then 80 zero bytes (SQLite reads "reserved bytes per page = 80" from the header and ignores them).
-- Verify at open: page 1 must pass the HMAC check, and its plaintext header must show page size 4096 and reserve 80.
-  Otherwise: "wrong key or unsupported cipher settings".
-
-## 5. WAL: why an overlay, and how
-
-SQLCipher computes the WAL frame checksums over the **encrypted** page (in `wal.c`, `walEncodeFrame` runs after
-`sqlcipherPagerCodec`). A VFS that decrypts in `ReadAt` would make SQLite's checksum check fail, and SQLite would
-quietly ignore the WAL. Newer messages would be missing (violates F3).
-
-So the reader builds a **snapshot** at open time and hides the WAL from SQLite:
-
-1. Read `db.sqlite-wal` (if it exists and has frames). WAL header: 32 bytes (magic, version, page size, checkpoint seq, salt1, salt2, checksum).
-2. Walk the frames (24-byte header + 4096-byte encrypted page). Check salt1/salt2 against the header and the
-   cumulative checksum (computed over the encrypted bytes, byte order from the magic, as in SQLite).
-   Stop at the first invalid frame.
-3. Keep only frames up to and including the **last commit frame** (`nTruncate > 0`). Build `map[pgno]walOffset` (last frame wins) and `dbPages = nTruncate`.
-4. `ReadAt(page n)`: if `n` is in the map, decrypt that frame's page (HMAC with pgno `n`). Otherwise read the page from `db.sqlite`.
-   `Size()` = `dbPages * 4096` (or the file size if there is no WAL).
-5. In the plaintext page 1, set the header's write/read version bytes (offsets 18–19) from 2 (WAL) to 1 (legacy). Then SQLite
-   never looks for a WAL or `-shm` file, and readervfs's immutable mode stays consistent.
-
-### Consistency with a running Signal
-- Signal can write or checkpoint during a query. Mitigation: per run, record WAL size + salts + checkpoint seq at open.
-  After the query, check again. If a checkpoint happened (salt or seq changed) or `db.sqlite` changed size, discard the
-  results and run once more. HMAC failures on a page halfway through a query count as "changed" and also trigger one retry.
-- A run is short (ms), so a retry is rare and cheap. After 3 failed attempts: clear error message.
-
-## 6. Full-text search: `signal_tokenizer` in Go
-
-Signal's tokenizer ([Signal-FTS5-Extension](https://github.com/signalapp/Signal-FTS5-Extension), `src/lib.rs`):
-- Finds URLs (linkify) and splits them into scheme / userinfo / host / port / path. When **indexing**, it also emits host suffixes as synonyms. When **querying**, it emits the host as one token.
-- Everything else: UAX #29 words (`unicode_word_indices`). Each word is normalized: NFD, drop U+0300–U+036F (combining diacritics), lowercase.
-
-sigq only queries an index Signal built, so only the **query** path has to match exactly:
-- Port `normalize_into` and word segmentation one-to-one (with `uniseg` and `norm.NFD`).
-- Port URL splitting for query mode. A simple URL detector is enough at first (scheme or `www.`/domain heuristics).
-  Document where it differs from linkify. The edge cases matter only when someone searches for a URL.
-- Port the Rust test cases (`it_normalizes_segment`, `it_emits_segments`, `it_tokenizes_urls*`) as Go table tests.
-
-Query: `SELECT m.… FROM messages_fts f JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH ? [AND m.conversationId = ?] [AND m.sent_at >= ?] ORDER BY m.sent_at DESC LIMIT ?`.
-User input is turned into a safe FTS5 query: each term quoted, plus a prefix `*` on the last term, as Signal Desktop does.
-Fallback to `LIKE` with `-like`, or when `messages_fts` is missing.
-
-mattn/go-sqlite3 has no Go API for FTS5 tokenizers, so in the cgo build the same tokenizer would need C or the Rust
-extension. That makes the tokenizer a reason to make pure Go the default eventually.
-
-## 7. Performance
-
-- The Wasm→Go SQLite is slower than native C, typically 1.5–3× on CPU-heavy work. Indexed queries touch few pages, so they stay in single-digit to low double-digit ms.
-- Decryption: Go's AES and SHA-512 use hardware instructions on arm64/amd64. Expect several hundred MB/s to 1+ GB/s per core.
-- Decrypted-page LRU cache inside the reader (e.g. 64 MB), so SQLite's own page cache and ours don't decrypt twice.
-- A full-table `LIKE` scan will be slower than with cgo (estimate 3–8 s for 1 GB). That is acceptable only because FTS (§6) replaces it.
-- Optional: `-no-hmac` debug flag to measure HMAC cost. **Never** the default (N4).
-
-## 8. Code layout
+## 3. Packages and interfaces
 
 ```
-internal/sigkey/          unchanged
-internal/sqlcipher/       pure Go: Reader (SizeReaderAt) = page decryption + WAL snapshot; no SQLite import
-internal/sqldb/           cgo backend (build tag: cgo && !purego) — current code
-internal/sqldb_purego/    ncruces + readervfs + fts5 tokenizer (build tag: !cgo || purego)
-internal/signaltok/       tokenizer (pure Go, shared by both backends where possible)
-cmd/sigq/                 unchanged apart from the FTS search path
+internal/sqlcipher/   pure Go, no SQLite import. Page decryption.
+internal/sqldb/       Open(path, key string, readOnly bool) (*sql.DB, error); Versions(*sql.DB) (sqlite, cipher string, err error)
+  stamp.go            no build tag: Stamp/TakeStamp (§5), used by cmd/sigq with both backends
+  sqldb_cgo.go        build tag: cgo && !purego   (current code, unchanged behaviour)
+  sqldb_purego.go     build tag: !cgo || purego   (ncruces driver + readervfs + sqlcipher.Reader)
+cmd/sigq/             buffers command output and retries on a changed Stamp (§5)
 ```
 
-Both backends implement the same small interface: `Open(dataDir, key) (*sql.DB, error)` + `Versions`.
-`just build` stays cgo. `just build-purego` = `CGO_ENABLED=0 go build -tags purego`.
+`internal/sqlcipher`:
 
-## 9. Testing
+```go
+// Open reads the salt, derives the HMAC key and checks page 1. It ignores
+// path+"-wal" (see §5). It never writes.
+func Open(path string, key []byte) (*Reader, error)
 
-- **Crypto tests** (`internal/sqlcipher`): make a small database with the cgo build and a known key (checked in under `testdata/`, a few pages).
-  The pure-Go reader must pass the HMAC check on every page and decrypt page 1 to a header with `SQLite format 3`, page size 4096 and reserve 80.
-  Through readervfs, `PRAGMA integrity_check` must return `ok` and the row counts must match. A wrong key must give the "wrong key" error.
-- **WAL tests:** extend `cmd/gen` with `-keep-wal`: write messages with `wal_autocheckpoint=0` and copy `db.sqlite` +
-  `-wal` while the connection is still open. Cases: no WAL, WAL with committed frames only, WAL with an uncommitted tail,
-  WAL after a reset (old frames with stale salts).
-- **Parity tests:** a fixed set of `read`/`search`/`chats` commands against the test DB with both backends. Output must be identical.
-- **Tampering tests:** flip 1 byte in a page or in the WAL → clear error (or retry), never wrong data.
-- **Fuzz:** `FuzzReadAt` on random page bytes (no panics). `FuzzTokenizer` against the Rust reference (optional: run the Rust crate's test binary on generated input and compare tokens).
-- **Real DB:** checklist in §11, phase 4.
+// Reader serves the plaintext database, as SQLite would see it without
+// encryption and without a WAL. It implements ioutil.SizeReaderAt.
+func (r *Reader) ReadAt(p []byte, off int64) (int, error) // any offset and length; plaintext page 1 has bytes 18-19 = 1
+func (r *Reader) Size() (int64, error)                    // main file size
+func (r *Reader) Close() error
 
-## 10. Phases
+var ErrWrongKey = errors.New("wrong key or unsupported cipher settings") // page 1 HMAC fails at Open
+type PageError struct{ Pgno uint32 }                                    // HMAC failure on a later page
+```
+
+`sqldb_purego.go`: `Open` calls `sqlcipher.Open`, registers the reader with `readervfs.Create(uniqueName, r)`, and opens
+`file:<uniqueName>?vfs=reader` with the ncruces `driver` package. `readOnly=false` returns an error (the pure-Go backend
+cannot write; `cmd/gen` keeps using cgo). `Versions` returns `cipher = "pure-go"`.
+
+## 4. Page format (confirmed in §1)
+
+- Salt: file bytes 0–15. HMAC key: `pbkdf2.Key(sha512.New, encKey, salt XOR 0x3a (each byte), 2, 32)`. AES key: the 32 raw key bytes.
+- Page `n` (1-based) at file offset `(n-1)*4096`. Data: `[off : 4016]` with `off = 16` for page 1, else 0. IV: `[4016:4032]`. HMAC: `[4032:4096]`.
+- Check: `HMAC-SHA512(hmacKey, data ‖ IV ‖ uint32_le(n))` equals the stored HMAC (`hmac.Equal`).
+- Decrypt: AES-256-CBC with that IV, no padding.
+- Plaintext page: page 1 = `"SQLite format 3\x00"` + decrypted data; other pages = decrypted data; then 80 zero bytes.
+- In plaintext page 1, set bytes 18 and 19 to 1 (WAL → legacy), so SQLite never looks for `-wal` or `-shm`.
+- At Open: page 1 must pass the HMAC check and decrypt to page size 4096 (bytes 16–17) and reserve 80 (byte 20). Otherwise `ErrWrongKey`.
+- No page cache in the reader. SQLite's page cache (sigq sets `cache_size = -65536`) is enough, as the spike showed.
+
+## 5. WAL and a running Signal
+
+Signal checkpoints with TRUNCATE right after each write (§1), so `db.sqlite-wal` is almost always empty. sigq does not
+replay WAL frames.
+
+```go
+// Stamp records size and mtime of path and path+"-wal".
+type Stamp struct{ /* unexported */ }
+func TakeStamp(path string) (Stamp, error)
+func (s Stamp) Equal(o Stamp) bool
+```
+
+1. **Before** (purego `Open` only; the cgo backend reads the WAL itself): if `db.sqlite-wal` exists and is not empty, wait 100 ms and check again, at most 3 times. If it is still
+   not empty, go on with the main file only and print to stderr:
+   `sigq: Signal has uncheckpointed writes; the newest messages may be missing`.
+2. **During/after** (`cmd/sigq`, both backends): `TakeStamp` before Open and again after the command.
+   If anything changed, or a `*sqlcipher.PageError` occurred, discard the output and run the command again (at most 3
+   times), then fail with "Signal kept writing; try again". A checkpoint rewrites pages of `db.sqlite` in place, so pages
+   read during one can each pass the HMAC check and still not belong together; this check catches that.
+
+To make step 2 possible, commands buffer their output and print only after the check passes.
+
+Not done, possibly later: replaying committed WAL frames (SQLCipher's WAL checksums cover the encrypted page, so the
+reader would apply frames itself: header and frame checksum validation, salts, last commit frame, `map[pgno]frame`).
+
+## 6. Test fixtures and tests
+
+Fixtures are made once with the cgo build (`cmd/gen`) and checked in under `internal/sqlcipher/testdata/` (key in a `.key` file next to each).
+
+| Fixture | How |
+|---|---|
+| `plain.db` | `gen --messages 300 --convos 10`, checkpointed, no WAL |
+
+Tests that must exist and pass with `CGO_ENABLED=0` (written before the code, from this spec):
+
+- **T1** `plain.db`: Open succeeds; plaintext page 1 starts with `SQLite format 3\0`, page size 4096, reserve 80, bytes 18–19 = 1; `Size` = file size.
+- **T2** wrong key → `ErrWrongKey`; truncated file (< 4096 bytes) → error, no panic.
+- **T3** flip one byte in page 1 → `ErrWrongKey`; flip one byte in page 5 → reading page 5 gives `*PageError{Pgno: 5}`, never data.
+- **T4** `ReadAt` with arbitrary offsets and lengths (0..100, 100..4196, across page boundaries) equals the same slice of the full plaintext.
+- **T5** through `sqldb.Open` (purego): `PRAGMA integrity_check` = `ok`; row counts of `messages` and `conversations` equal the cgo backend's on the same fixture.
+- **T6** a non-empty `-wal` next to `plain.db` that stays → the run completes with the main file's data and the stderr warning; a `-wal` that is truncated during the wait → no warning. A main file whose mtime changes during a run → the command runs again.
+- **T7** no file is created or changed in the fixture directory (compare names, sizes and mtimes before and after).
+- **T8** fuzz `ReadAt` on random page bytes: no panic.
+- **Parity** `just parity`: run a fixed list of 20 `sigq` commands with both binaries against a fixture made by `just testdata`, and `diff` the output. Must be empty.
+
+## 7. Phases
+
+Each phase is one PR. `just build` stays cgo until phase 3.
 
 | # | Deliverable | Done when |
 |---|---|---|
-| 1 | `internal/sqlcipher.Reader` without WAL + `sqldb_purego` with readervfs | `CGO_ENABLED=0` binary reads the synthetic DB (after a checkpoint). Crypto golden tests green. Parity for `read`/`chats`. |
-| 2 | WAL snapshot + retry on concurrent change | All WAL test cases green. Parity with the cgo backend on a DB with an open WAL. |
-| 3 | `internal/signaltok` + FTS search path | Ported Rust tests green. `search` uses `messages_fts`. Tested on a plaintext test DB that ncruces builds with the Go tokenizer (an encrypted DB with an FTS index can't be generated without Signal's tokenizer in the cgo build). < 300 ms on 1 GB. |
-| 4 | Real-DB validation (macOS) | Parity cgo ↔ pure Go on the real database, with Signal running, for 20+ commands. No HMAC errors. Timings meet N2. |
-| 5 | Default switch + release | `just build` = pure Go. cgo backend behind a tag. GoReleaser (darwin arm64/amd64, linux amd64). |
+| 1 | `internal/sqlcipher`, `sqldb` split by build tag, WAL guard (§5), `just build-purego`, `just parity`, fixture `plain.db` | T1–T8 pass with `CGO_ENABLED=0`; `just parity` empty on `just testdata` |
+| 2 | Real-database check | `just parity` with `--dir` pointing at the real data dir, Signal running, 20 commands: empty diff, no HMAC errors, N2 timings met |
+| 3 | Default switch + release | `just build` = pure Go; cgo behind `-tags cgo_sqlcipher`; GoReleaser for darwin arm64/amd64 and linux amd64 |
 
-## 11. Risks and open questions
+## 8. Later: full-text search
 
-- **Signal's cipher settings.** Assumed: SQLCipher 4 defaults (4096 / HMAC-SHA512 / reserve 80 / LE pgno). Check first on the real DB (phase 1 test: page 1 HMAC).
-  If Signal changes them, the reader must read the settings from options or fail clearly.
-- **Go 1.26 requirement** of current ncruces. Pin a release. Check that the local Go toolchain is new enough.
-- **readervfs immutability.** SQLite trusts that the data does not change during a connection. The snapshot + retry (§5) covers that. A sigq run never keeps a connection open long.
-- **Tokenizer drift.** If Signal changes its tokenizer (or its `linkify` behaviour), query tokens for URLs can differ. Word search depends only on NFD + diacritics + lowercase + UAX #29 (also versions of the Unicode tables: compare `uniseg`'s Unicode version with Rust's `unicode-segmentation`).
-- **Long messages** (> ~2 KB, full text in an encrypted attachment) remain out of scope, same as the cgo backend.
-- **WAL with a page size other than 4096** or a `-wal` larger than expected: read in streaming fashion, never assume the WAL fits a fixed budget, but cap it (e.g. 256 MB) with a clear error.
+`messages_fts` (FTS5 with `signal_tokenizer`) would make search independent of database size. It needs a Go port of
+the query path of [Signal-FTS5-Extension](https://github.com/signalapp/Signal-FTS5-Extension) (`src/lib.rs`): UAX #29
+words, NFD, drop U+0300–U+036F, lowercase, plus URL splitting. Not done now: the full `LIKE` scan takes ~230 ms on a
+~300 MB database, and a tokenizer that differs from Signal's in edge cases would silently miss results.
+
+## 9. Risks
+
+- **Signal changes cipher settings.** Open checks page 1 and fails with `ErrWrongKey`; the error text should name both causes.
+- **Signal writes during a query** (see §5). A run takes milliseconds.
+- **Signal stops checkpointing right away** (crash, long transaction, new version): sigq warns and misses the newest messages; WAL replay (§5) would then be needed.
+- **ncruces needs Go 1.26.** Pinned at v0.38.2.
+- **Long messages** (> ~2 KB, full text in an encrypted attachment) stay out of scope, same as the cgo backend.
