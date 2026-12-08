@@ -47,7 +47,7 @@ Out of scope: writing, re-keying, cipher settings other than SQLCipher 4 default
 ```
 internal/sqlcipher/   pure Go, no SQLite import. Page decryption + WAL replay.
 internal/sqldb/       Open(path, key string, readOnly bool) (*sql.DB, error); Versions(*sql.DB) (sqlite, cipher string, err error)
-  stamp.go            no build tag: Stamp/TakeStamp (§5), used by cmd/sigq with both backends
+  stamp.go            no build tag: Stamp/TakeStamp (§5); cmd/sigq uses it when NeedsStableRun (pure Go)
   sqldb_cgo.go        build tag: cgo && !purego   (current code, unchanged behaviour)
   sqldb_purego.go     build tag: !cgo || purego   (ncruces driver + readervfs + sqlcipher.Reader)
 cmd/sigq/             buffers command output and retries on a changed Stamp (§5)
@@ -91,8 +91,9 @@ SQLCipher computes WAL frame checksums over the **encrypted** page, so a VFS tha
 reads the WAL itself would fail the checksums and lose committed data. The reader applies the WAL itself and hides it
 from SQLite (page 1 says "legacy", §4):
 
-1. Read `db.sqlite-wal` into memory at Open if it exists and is at least 32 bytes; refuse one over 256 MB with a clear
-   error. Header (big-endian): magic `0x377f0682` or `0x377f0683` (checksums little / big endian), version 3007000,
+1. At Open, read `db.sqlite-wal` once (if it exists and is at least 32 bytes) to validate it; keep only the frame
+   index, and read pages on demand. No size cap: SQLite does not shrink the WAL after a checkpoint, and reading stops
+   at the first invalid frame. Header (big-endian): magic `0x377f0682` or `0x377f0683` (checksums little / big endian), version 3007000,
    page size (must be 4096), checkpoint seq, salt1, salt2, checksum-1, checksum-2. If the header checksum (over the
    first 24 bytes) fails, there is no valid WAL: use the main file only.
 2. Frames: 24-byte header (pgno, nTruncate = db size in pages after a commit or 0, salt1, salt2, checksum-1,
@@ -102,8 +103,9 @@ from SQLite (page 1 says "legacy", §4):
 3. Keep frames up to and including the last valid commit frame (`nTruncate > 0`). `map[pgno]frameOffset`, last frame
    wins, ignoring pgno > nTruncate. `dbPages = nTruncate` of that commit, else main file size / 4096.
 4. `ReadAt` of page `n`: if `n` is in the map, decrypt that frame's page (HMAC with pgno `n`; failure →
-   `*PageError{Pgno: n, Frame: i}`), else read the main file. Pages beyond the main file and not in the map are zeros
-   (SQLite only reads them if `dbPages` says they exist, which then means they are in the map).
+   `*PageError{Pgno: n, Frame: i}`; also when the frame header no longer has pgno `n` and the header's salts, i.e. the
+   WAL was restarted after Open), else read the main file. A page beyond the main file and not in the map is a
+   `PageError`, never zeros.
 5. Page 1 may come from the WAL too; the salt for key derivation always comes from the main file.
 
 ```go
@@ -113,11 +115,12 @@ func TakeStamp(path string) (Stamp, error)
 func (s Stamp) Equal(o Stamp) bool
 ```
 
-Consistency (`cmd/sigq`, both backends): `TakeStamp` before Open and again after the command. If anything changed, or
-a `*sqlcipher.PageError` occurred, discard the output and run the command again (at most 3 times), then fail with
-"Signal kept writing; try again". A checkpoint rewrites pages of `db.sqlite` in place, so pages read during one can
+Consistency (`cmd/sigq`, pure-Go backend only; cgo gets a consistent snapshot from SQLite's WAL locks and streams its
+output): `TakeStamp` before Open and again after the command. If anything changed, discard the output and any error
+and run the command again (at most 3 times), then fail with "kept changing" plus the last error. An error with
+unchanged stamps (a `PageError` then means corruption) is reported at once. A checkpoint rewrites pages of `db.sqlite` in place, so pages read during one can
 each pass the HMAC check and still not belong together; this check catches that. Commands buffer their output and
-print only after the check passes.
+print only after the check passes, so pure-Go output does not stream (`read | head` waits for the whole result).
 
 ## 6. Test fixtures and tests
 

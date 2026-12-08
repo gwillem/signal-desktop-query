@@ -39,6 +39,7 @@ type PageError struct {
 	Frame int // WAL frame index, or -1 for the main file
 }
 
+// Error describes the page and where it was read from.
 func (e *PageError) Error() string {
 	if e.Frame >= 0 {
 		return fmt.Sprintf("page %d (WAL frame %d) failed the HMAC check (corrupt, or changed while reading)", e.Pgno, e.Frame)
@@ -49,11 +50,10 @@ func (e *PageError) Error() string {
 // Reader serves the decrypted database. It implements ioutil.SizeReaderAt.
 // It is safe for concurrent use.
 type Reader struct {
-	f         *os.File
-	mainPages uint32
-	size      int64
-	blk       cipher.Block
-	wal       *wal // nil without committed frames
+	f    *os.File
+	size int64
+	blk  cipher.Block
+	wal  *wal // nil without committed frames
 
 	mu  sync.Mutex // guards mac and buf
 	mac hash.Hash
@@ -101,13 +101,19 @@ func newReader(f *os.File, key []byte) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Reader{f: f, mainPages: uint32(st.Size() / pageSize), size: st.Size(), blk: blk, mac: hmac.New(sha512.New, hkey)}
+	r := &Reader{f: f, size: st.Size(), blk: blk, mac: hmac.New(sha512.New, hkey)}
 	if r.wal, err = readWAL(f.Name() + "-wal"); err != nil {
 		return nil, err
 	}
 	if r.wal != nil {
 		r.size = int64(r.wal.dbPages) * pageSize
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			r.wal.close() //nolint:errcheck
+		}
+	}()
 
 	p1 := make([]byte, pageSize)
 	if err := r.page(1, p1); err != nil {
@@ -120,6 +126,7 @@ func newReader(f *os.File, key []byte) (*Reader, error) {
 	if binary.BigEndian.Uint16(p1[16:18]) != pageSize || p1[20] != reserve {
 		return nil, ErrWrongKey
 	}
+	ok = true
 	return r, nil
 }
 
@@ -129,7 +136,11 @@ func (r *Reader) page(pgno uint32, dst []byte) error {
 	defer r.mu.Unlock()
 	raw, frame := r.buf[:], -1
 	if fr, ok := r.wal.frame(pgno); ok {
-		raw, frame = r.wal.page(fr), fr
+		var err error
+		if raw, err = r.wal.page(fr, pgno); err != nil {
+			return err
+		}
+		frame = fr
 	} else if _, err := r.f.ReadAt(raw, int64(pgno-1)*pageSize); err != nil {
 		// A short read (the file shrank, or a page past its end that is not
 		// in the WAL) must not reach SQLite: ncruces would serve zeros.
@@ -192,8 +203,9 @@ func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// Size returns the size of the main database file.
+// Size returns the size of the database with the WAL applied: the main file's
+// size, or the page count of the WAL's last commit.
 func (r *Reader) Size() (int64, error) { return r.size, nil }
 
-// Close closes the database file.
-func (r *Reader) Close() error { return r.f.Close() }
+// Close closes the database and WAL files.
+func (r *Reader) Close() error { return errors.Join(r.f.Close(), r.wal.close()) }

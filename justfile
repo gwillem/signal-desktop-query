@@ -34,7 +34,9 @@ parity dir="testdata/Signal" password="test-keychain-password": build build-pure
     dir="{{dir}}"; pw="{{password}}"
     out=$(mktemp -d)
     # Chat names: from the DB itself, so the list works on real data too.
-    mapfile -t chats < <(./bin/sigq --dir "$dir" --password "$pw" chats -n 3 | cut -f3)
+    chats=()
+    while IFS= read -r c; do chats+=("$c"); done < <(./bin/sigq --dir "$dir" --password "$pw" chats -n 3 | cut -f3)
+    [ ${#chats[@]} -gt 0 ] || { echo "no chats found in $dir"; exit 1; }
     cmds=(
       "chats" "chats -n 20" "chats --since 2w" "chats --until 2025-01-01 -n 50" "chats a"
       "search de" "search de -n 500" "search factuur --since 52w" "search xyzzy" "search de --until 2025-06-01 -n 100"
@@ -51,7 +53,7 @@ parity dir="testdata/Signal" password="test-keychain-password": build build-pure
         pre="${cmds[$i]%%--chat=*}"; rest="${cmds[$i]#*--chat=}"
         name="${rest%% -*}"; tail="${rest#"$name"}"
         read -ra a1 <<< "$pre"; read -ra a2 <<< "$tail"
-        args=("${a1[@]}" "--chat=$name" "${a2[@]}")
+        args=(${a1[@]+"${a1[@]}"} "--chat=$name" ${a2[@]+"${a2[@]}"}) # bash 3.2: empty array + set -u
       fi
       ./bin/sigq        --dir "$dir" --password "$pw" "${args[@]}" > "$out/cgo.$i" 2>&1; echo "exit $?" >> "$out/cgo.$i"
       ./bin/sigq-purego --dir "$dir" --password "$pw" "${args[@]}" > "$out/pure.$i" 2>&1; echo "exit $?" >> "$out/pure.$i"

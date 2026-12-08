@@ -74,3 +74,8 @@ func Versions(db *sql.DB) (sqlite, cipher string, err error) {
 	err = db.QueryRow("SELECT sqlite_version()").Scan(&sqlite)
 	return sqlite, "pure-go", err
 }
+
+// NeedsStableRun is true: Signal may write db.sqlite while sqlcipher.Reader
+// reads it, so cmd/sigq buffers a command's output and runs it again if the
+// database changed (see runStable).
+const NeedsStableRun = true

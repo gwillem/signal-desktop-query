@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -130,16 +131,18 @@ func TestRunStable(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name     string
-		changes  int // attempts that change the file
-		pageErrs int // attempts that return a PageError
+		changes  int   // attempts that change the file
+		fail     error // returned by every attempt
 		wantRuns int
 		wantOut  string
-		wantErr  bool
+		wantErr  string // substring; "" means no error
 	}{
-		{"stable", 0, 0, 1, "out 1\n", false},
-		{"changed once", 1, 0, 2, "out 2\n", false},
-		{"page error once", 0, 1, 2, "out 2\n", false},
-		{"always changing", 99, 0, 3, "", true},
+		{"stable", 0, nil, 1, "out 1\n", ""},
+		{"changed once", 1, nil, 2, "out 2\n", ""},
+		{"page error, stable: corruption, no retry", 0, &sqlcipher.PageError{Pgno: 7}, 1, "out 1\n", "page 7"},
+		{"page error while changing: retried", 1, nil, 2, "out 2\n", ""},
+		{"always changing", 99, nil, 3, "", "kept changing"},
+		{"always changing keeps the last error", 99, errors.New("wrong key"), 3, "", "wrong key"},
 	} {
 		runs := 0
 		var stdout, stderr bytes.Buffer
@@ -149,18 +152,36 @@ func TestRunStable(t *testing.T) {
 			fmt.Fprintf(e, "err %d\n", runs) //nolint:errcheck // bytes.Buffer
 			if runs <= tc.changes {
 				touch(runs + 1)
+				if tc.fail == nil {
+					return &sqlcipher.PageError{Pgno: 3, Frame: -1}
+				}
 			}
-			if runs <= tc.pageErrs {
-				return &sqlcipher.PageError{Pgno: 7}
-			}
-			return nil
+			return tc.fail
 		})
-		if (err != nil) != tc.wantErr || runs != tc.wantRuns || stdout.String() != tc.wantOut {
+		if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) ||
+			runs != tc.wantRuns || stdout.String() != tc.wantOut {
 			t.Errorf("%s: err=%v runs=%d out=%q", tc.name, err, runs, stdout.String())
 		}
-		if !tc.wantErr && stderr.String() != fmt.Sprintf("err %d\n", runs) {
+		if tc.wantOut != "" && stderr.String() != fmt.Sprintf("err %d\n", runs) {
 			t.Errorf("%s: stderr %q: only the last attempt's output may be printed", tc.name, stderr.String())
 		}
+	}
+}
+
+// The key is fetched once per process: each keychain lookup may show a macOS
+// prompt, and runStable may open the database up to three times.
+func TestDBKeyCached(t *testing.T) {
+	calls := 0
+	old := loadKey
+	t.Cleanup(func() { loadKey = old; keyCache = keyResult{} })
+	loadKey = func() (string, error) { calls++; return "k", nil }
+	for range 3 {
+		if k, err := dbKey(); k != "k" || err != nil {
+			t.Fatalf("dbKey = %q, %v", k, err)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("loadKey called %d times, want 1", calls)
 	}
 }
 

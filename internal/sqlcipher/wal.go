@@ -1,9 +1,11 @@
 package sqlcipher
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -16,54 +18,50 @@ const (
 	walMagicLE   = 0x377f0682 // checksums over little-endian words
 	walMagicBE   = 0x377f0683 // checksums over big-endian words
 	walVersion   = 3007000
-	maxWAL       = 256 << 20
 )
 
-// wal holds the committed frames of a -wal file, read into memory at Open.
-// SQLCipher's WAL checksums cover the encrypted pages, so the frames are
-// validated here and decrypted like main-file pages.
+// wal indexes the committed frames of a -wal file. Open reads the file once
+// to check the checksums; pages are read again on demand. SQLCipher's WAL
+// checksums cover the encrypted pages, so a page is checked by its HMAC like
+// a main-file page, and its frame header must still carry the same pgno and
+// salt (else the WAL was restarted after Open).
 type wal struct {
-	data    []byte
+	f       *os.File
+	salt    [8]byte
 	frames  map[uint32]int // pgno -> frame index, last committed frame wins
 	dbPages uint32         // database size in pages after the last commit
+	buf     [frameLen]byte // guarded by Reader.mu
 }
 
 // readWAL returns the committed frames of the WAL at path, or nil if there is
 // no WAL, it is empty, its header is invalid or it holds no commit.
 func readWAL(path string) (*wal, error) {
-	st, err := os.Stat(path)
+	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if st.Size() > maxWAL {
-		return nil, fmt.Errorf("%s is %d MB; refusing a WAL over %d MB", path, st.Size()>>20, maxWAL>>20)
+	w, err := parseWAL(f)
+	if w == nil {
+		f.Close() //nolint:errcheck
 	}
-	if st.Size() < walHeaderLen {
-		return nil, nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxWAL { // grew after the Stat
-		return nil, fmt.Errorf("%s is over %d MB; refusing it", path, maxWAL>>20)
-	}
-	return parseWAL(data)
+	return w, err
 }
 
 // parseWAL validates the header and frames as SQLite does (salts and the
 // running checksum) and keeps the frames up to the last commit. It returns
 // nil if there is no valid WAL. Like SQLite, it refuses a WAL whose header
 // checksum is valid but whose version or page size it does not support.
-func parseWAL(data []byte) (*wal, error) {
-	if len(data) < walHeaderLen {
-		return nil, nil
+func parseWAL(f *os.File) (*wal, error) {
+	rd := bufio.NewReaderSize(f, 1<<20)
+	var hdr [walHeaderLen]byte
+	if _, err := io.ReadFull(rd, hdr[:]); err != nil {
+		return nil, ignoreShort(err)
 	}
 	be := binary.BigEndian
-	magic := be.Uint32(data[0:4])
+	magic := be.Uint32(hdr[0:4])
 	if magic != walMagicLE && magic != walMagicBE {
 		return nil, nil
 	}
@@ -71,21 +69,27 @@ func parseWAL(data []byte) (*wal, error) {
 	if magic == walMagicBE {
 		order = binary.BigEndian
 	}
-	s1, s2 := walChecksum(order, 0, 0, data[:24])
-	if s1 != be.Uint32(data[24:28]) || s2 != be.Uint32(data[28:32]) {
+	s1, s2 := walChecksum(order, 0, 0, hdr[:24])
+	if s1 != be.Uint32(hdr[24:28]) || s2 != be.Uint32(hdr[28:32]) {
 		return nil, nil
 	}
-	if v, ps := be.Uint32(data[4:8]), be.Uint32(data[8:12]); v != walVersion || ps != pageSize {
+	if v, ps := be.Uint32(hdr[4:8]), be.Uint32(hdr[8:12]); v != walVersion || ps != pageSize {
 		return nil, fmt.Errorf("unsupported WAL (version %d, page size %d)", v, ps)
 	}
-	salt := data[16:24]
 
-	w := &wal{data: data, frames: map[uint32]int{}}
+	w := &wal{f: f, frames: map[uint32]int{}}
+	copy(w.salt[:], hdr[16:24])
 	pending := map[uint32]int{}
-	for i := 0; walHeaderLen+(i+1)*frameLen <= len(data); i++ {
-		fh := data[walHeaderLen+i*frameLen:]
+	fh := w.buf[:]
+	for i := 0; ; i++ {
+		if _, err := io.ReadFull(rd, fh); err != nil {
+			if err = ignoreShort(err); err != nil {
+				return nil, err
+			}
+			break
+		}
 		pgno, nTruncate := be.Uint32(fh[0:4]), be.Uint32(fh[4:8])
-		if pgno == 0 || string(fh[8:16]) != string(salt) {
+		if pgno == 0 || string(fh[8:16]) != string(w.salt[:]) {
 			break
 		}
 		s1, s2 = walChecksum(order, s1, s2, fh[:8])
@@ -111,6 +115,14 @@ func parseWAL(data []byte) (*wal, error) {
 	return w, nil
 }
 
+// ignoreShort treats a WAL that ends mid-header or mid-frame as ending there.
+func ignoreShort(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil
+	}
+	return err
+}
+
 // walChecksum is SQLite's walChecksumBytes: Fibonacci-weighted sums over
 // 32-bit words. len(b) must be a multiple of 8.
 func walChecksum(order binary.ByteOrder, s1, s2 uint32, b []byte) (uint32, uint32) {
@@ -130,8 +142,25 @@ func (w *wal) frame(pgno uint32) (int, bool) {
 	return f, ok
 }
 
-// page returns the encrypted page of frame i.
-func (w *wal) page(i int) []byte {
-	o := walHeaderLen + i*frameLen + frameHdrLen
-	return w.data[o : o+pageSize]
+// page reads frame i, which must hold pgno, and returns its encrypted page.
+// The caller holds Reader.mu.
+func (w *wal) page(i int, pgno uint32) ([]byte, error) {
+	if _, err := w.f.ReadAt(w.buf[:], walHeaderLen+int64(i)*frameLen); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, &PageError{Pgno: pgno, Frame: i}
+		}
+		return nil, err
+	}
+	if binary.BigEndian.Uint32(w.buf[0:4]) != pgno || string(w.buf[8:16]) != string(w.salt[:]) {
+		return nil, &PageError{Pgno: pgno, Frame: i}
+	}
+	return w.buf[frameHdrLen:], nil
+}
+
+// close closes the WAL file. w may be nil.
+func (w *wal) close() error {
+	if w == nil {
+		return nil
+	}
+	return w.f.Close()
 }

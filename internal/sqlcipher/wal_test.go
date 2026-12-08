@@ -467,18 +467,18 @@ func TestWALMainPageError(t *testing.T) {
 	}
 }
 
-// §5.1: a WAL over 256 MB is refused.
-func TestWALTooLarge(t *testing.T) {
+// A WAL file over 256 MB (SQLite does not shrink it after a checkpoint) is
+// read like any other: only its valid frames count, the rest is not read.
+func TestWALLargeFile(t *testing.T) {
 	p := tWALDir(t, tWALCommit, tReadFile(t, tWALCommit+"-wal"))
-	// 257 MiB, sparse: over 256 MB in either reading of "MB".
-	const size = 257 << 20
+	want := tReadAll(t, tOpenKey(t, p, tWALKey(t)))
+	// 300 MiB, sparse: zero frames after the valid ones end the WAL.
+	const size = 300 << 20
 	if err := os.Truncate(p+"-wal", size); err != nil {
 		t.Fatal(err)
 	}
-	r, err := Open(p, tWALKey(t))
-	if err == nil {
-		r.Close() //nolint:errcheck
-		t.Fatal("no error for a 257 MiB WAL")
+	if got := tReadAll(t, tOpenKey(t, p, tWALKey(t))); !bytes.Equal(got, want) {
+		t.Fatal("plaintext differs after growing the WAL file")
 	}
 	st, err := os.Stat(p + "-wal")
 	if err != nil {

@@ -28,7 +28,6 @@ import (
 	"github.com/jessevdk/go-flags"
 
 	"sigq/internal/sigkey"
-	"sigq/internal/sqlcipher"
 	"sigq/internal/sqldb"
 )
 
@@ -83,27 +82,28 @@ type versionCmd struct{}
 
 var start = time.Now()
 
-// Command output goes here; runStable points them at buffers.
+// Command output goes here; runStable points them at buffers during a run.
 var stdout, stderr io.Writer = os.Stdout, os.Stderr
 
 const runTries = 3
 
 // runStable runs run with buffered output and writes that output to stdout
-// and stderr only if the database at path did not change during the run and
-// no page failed its HMAC check. Otherwise it runs again, at most runTries
-// times. Signal may write or checkpoint at any time; the pure-Go backend
-// reads db.sqlite directly, so a run that overlaps a write can see pages that
-// do not belong together.
+// and stderr only if the database at path did not change during the run.
+// Otherwise it runs again, at most runTries times. Signal may write or
+// checkpoint at any time; the pure-Go backend reads db.sqlite directly, so a
+// run that overlaps a write can see pages that do not belong together. An
+// error from a run with an unchanged database (a PageError then means
+// corruption) is returned at once.
 func runStable(path string, stdout, stderr io.Writer, run func(o, e io.Writer) error) error {
+	var lastErr error
 	for range runTries {
 		var o, e bytes.Buffer
 		before, serr := sqldb.TakeStamp(path)
 		err := run(&o, &e)
 		if serr == nil {
-			after, aerr := sqldb.TakeStamp(path)
-			_, pageErr := errors.AsType[*sqlcipher.PageError](err)
-			if aerr != nil || !before.Equal(after) || pageErr {
-				log.Printf("database changed during the run; retrying")
+			if after, aerr := sqldb.TakeStamp(path); aerr != nil || !before.Equal(after) {
+				log.Printf("database changed during the run; retrying (%v)", err)
+				lastErr = err
 				continue
 			}
 		}
@@ -115,7 +115,11 @@ func runStable(path string, stdout, stderr io.Writer, run func(o, e io.Writer) e
 		}
 		return err
 	}
-	return errors.New("the database kept changing while reading (Signal is writing); try again")
+	const msg = "the database kept changing while reading (Signal is writing); try again"
+	if lastErr != nil {
+		return fmt.Errorf("%s: %w", msg, lastErr)
+	}
+	return errors.New(msg)
 }
 
 func main() {
@@ -130,11 +134,18 @@ func main() {
 		if cmd == nil {
 			return nil
 		}
-		err := runStable(filepath.Join(opts.Dir, "sql", "db.sqlite"), os.Stdout, os.Stderr, func(o, e io.Writer) error {
+		run := func(o, e io.Writer) error {
 			stdout, stderr = o, e
+			defer func() { stdout, stderr = os.Stdout, os.Stderr }()
 			defer closeStore()
 			return cmd.Execute(args)
-		})
+		}
+		var err error
+		if sqldb.NeedsStableRun {
+			err = runStable(filepath.Join(opts.Dir, "sql", "db.sqlite"), os.Stdout, os.Stderr, run)
+		} else {
+			err = run(os.Stdout, os.Stderr)
+		}
 		log.Printf("total: %v", time.Since(start).Round(time.Millisecond))
 		return err
 	}
@@ -210,22 +221,47 @@ type conv struct {
 	ActiveAt       int64 // Unix ms of the last activity (conversations.active_at)
 }
 
+// keyResult caches the database key for the process.
+type keyResult struct {
+	key  string
+	err  error
+	done bool
+}
+
+var keyCache keyResult
+
+// loadKey returns SIGNAL_DB_KEY, or the key from config.json and the keychain.
+var loadKey = func() (string, error) {
+	if key := os.Getenv("SIGNAL_DB_KEY"); key != "" {
+		return key, nil
+	}
+	return sigkey.Get(opts.Dir, opts.Password)
+}
+
+// dbKey calls loadKey once: a keychain lookup may show a macOS prompt, and
+// runStable may open the database several times.
+func dbKey() (string, error) {
+	if !keyCache.done {
+		keyCache.key, keyCache.err = loadKey()
+		keyCache.done = true
+	}
+	return keyCache.key, keyCache.err
+}
+
 func open() (*store, error) {
-	key := os.Getenv("SIGNAL_DB_KEY")
-	if key == "" {
-		var err error
-		if key, err = sigkey.Get(opts.Dir, opts.Password); err != nil {
-			return nil, err
-		}
+	key, err := dbKey()
+	if err != nil {
+		return nil, err
 	}
 	db, err := sqldb.Open(filepath.Join(opts.Dir, "sql", "db.sqlite"), key, true)
 	if err != nil {
 		return nil, err
 	}
+	s := &store{db: db, names: map[string]string{}, byID: map[string]string{}}
+	opened = s // closeStore closes it, also if the rest of open fails
 	if _, err := db.Exec("PRAGMA cache_size = -65536"); err != nil {
 		return nil, err
 	}
-	s := &store{db: db, names: map[string]string{}, byID: map[string]string{}}
 	rows, err := db.Query(`SELECT id, COALESCE(name, profileFullName, profileName, e164, id), type,
 		COALESCE(active_at, 0), COALESCE(serviceId, '') FROM conversations`)
 	if err != nil {
@@ -252,7 +288,6 @@ func open() (*store, error) {
 		s.names[ourID] = "Ik"
 	}
 	log.Printf("open+key: %v", time.Since(start).Round(time.Millisecond))
-	opened = s
 	return s, nil
 }
 

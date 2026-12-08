@@ -78,3 +78,28 @@ func TestPage1FailureKeepsPageError(t *testing.T) {
 	}
 	tWantPageError(t, err, 1, -1)
 }
+
+// WAL frames are read on demand. If Signal restarts the WAL after Open (new
+// salts, frames overwritten), a frame must give a PageError, never a page
+// from another version.
+func TestWALRestartedAfterOpen(t *testing.T) {
+	p := tWALDir(t, tWALCommit, tReadFile(t, tWALCommit+"-wal"))
+	r := tOpenKey(t, p, tWALKey(t))
+	var pgno uint32
+	var fr int
+	for pgno, fr = range r.wal.frames {
+		break
+	}
+	f, err := os.OpenFile(p+"-wal", os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{0xff}, int64(tWALHdr+fr*tFrameSize+8)); err != nil { // frame salt
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.ReadAt(make([]byte, pageSize), int64(pgno-1)*pageSize)
+	tWantPageError(t, err, pgno, fr)
+}
