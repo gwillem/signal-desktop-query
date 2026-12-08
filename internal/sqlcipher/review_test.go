@@ -68,7 +68,7 @@ func TestWALUnknownFormat(t *testing.T) {
 }
 
 // A damaged page 1 is reported as a wrong key, but must still carry the
-// PageError so a run that overlapped a checkpoint is retried.
+// PageError, so callers can tell it from a wrong key.
 func TestPage1FailureKeepsPageError(t *testing.T) {
 	p := tCopyFixture(t)
 	tFlipByte(t, p, 200)

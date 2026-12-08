@@ -102,7 +102,7 @@ func runStable(path string, stdout, stderr io.Writer, run func(o, e io.Writer) e
 		err := run(&o, &e)
 		if serr == nil {
 			if after, aerr := sqldb.TakeStamp(path); aerr != nil || !before.Equal(after) {
-				log.Printf("database changed during the run; retrying (%v)", err)
+				log.Printf("database changed during the run; retrying")
 				lastErr = err
 				continue
 			}

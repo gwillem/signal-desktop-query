@@ -118,7 +118,7 @@ func newReader(f *os.File, key []byte) (*Reader, error) {
 	p1 := make([]byte, pageSize)
 	if err := r.page(1, p1); err != nil {
 		if pe, ok := errors.AsType[*PageError](err); ok {
-			// Keep the PageError: a run that overlapped a checkpoint is retried.
+			// Keep the PageError: callers can tell a damaged page 1 from a wrong key.
 			return nil, fmt.Errorf("%w (%w)", ErrWrongKey, pe)
 		}
 		return nil, err
