@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"sigq/internal/sqlcipher"
+	"github.com/gwillem/sigq/internal/sqlcipher"
 )
 
 func TestParseWhen(t *testing.T) {
@@ -215,5 +215,11 @@ func TestRunStableStampFailsAfter(t *testing.T) {
 	})
 	if err != nil || runs < 2 || stdout.String() == "out 1\n" {
 		t.Errorf("err=%v runs=%d out=%q: want a retry after the failed stamp", err, runs, stdout.String())
+	}
+}
+
+func TestSigqVersion(t *testing.T) {
+	if v := sigqVersion(); v == "" {
+		t.Error("empty version")
 	}
 }

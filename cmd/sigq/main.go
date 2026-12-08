@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,8 +28,8 @@ import (
 
 	"github.com/jessevdk/go-flags"
 
-	"sigq/internal/sigkey"
-	"sigq/internal/sqldb"
+	"github.com/gwillem/sigq/internal/sigkey"
+	"github.com/gwillem/sigq/internal/sqldb"
 )
 
 const timeFmt = "2006-01-02 15:04"
@@ -156,7 +157,7 @@ func main() {
 		{"chats", "List chats, most recently active first", &chatsCmd{}},
 		{"read", "Print messages of one chat (oldest first; --limit N gives the newest N)", &readCmd{}},
 		{"search", "Search message text, newest first (default --limit 50)", &searchCmd{}},
-		{"version", "Print the linked SQLite and SQLCipher versions", &versionCmd{}},
+		{"version", "Print the sigq, SQLite and SQLCipher versions", &versionCmd{}},
 	} {
 		if _, err := p.AddCommand(c.name, c.short, "", c.data); err != nil {
 			panic(err)
@@ -463,7 +464,16 @@ func (c *searchCmd) Execute([]string) error {
 	return runMessages(c.rangeOpts, c.Chat, strings.Join(c.Args.Text, " "))
 }
 
-// Execute prints the linked library versions.
+// sigqVersion returns the module version that go install stamped, or
+// "devel" for a local build without one.
+func sigqVersion() string {
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "devel"
+}
+
+// Execute prints the sigq version and the linked library versions.
 func (versionCmd) Execute([]string) error {
 	s, err := open()
 	if err != nil {
@@ -473,7 +483,7 @@ func (versionCmd) Execute([]string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "SQLite %s, SQLCipher %s\n", v, c)
+	_, err = fmt.Fprintf(stdout, "sigq %s, SQLite %s, SQLCipher %s\n", sigqVersion(), v, c)
 	return err
 }
 

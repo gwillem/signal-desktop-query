@@ -1,3 +1,5 @@
+//go:build cgo_sqlcipher
+
 // gen builds a synthetic SQLCipher database shaped like Signal Desktop's
 // (tables, columns and the main messages index), plus a config.json holding
 // the database key encrypted the way Signal Desktop does on macOS.
@@ -18,8 +20,8 @@ import (
 
 	"github.com/jessevdk/go-flags"
 
-	"sigq/internal/sigkey"
-	"sigq/internal/sqldb"
+	"github.com/gwillem/sigq/internal/sigkey"
+	"github.com/gwillem/sigq/internal/sqldb"
 )
 
 var words = strings.Fields(`de het een en van ik je dat is niet op te met voor

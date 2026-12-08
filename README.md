@@ -4,25 +4,32 @@ Fast, read-only, on-demand search in your local Signal Desktop database, meant t
 A Go rewrite of the read path of [Sealjay/mcp-signal](https://github.com/Sealjay/mcp-signal), which loads the
 whole database into memory on every call. sigq runs targeted SQL against Signal's own indexes instead.
 
-Status: prototype. Tested against a synthetic SQLCipher database (1M messages, 1.1 GB) that uses Signal Desktop's
-tables, indexes, STRICT tables and `->>`. **Not yet tested against a real Signal Desktop database.**
+Pure Go: no cgo, no SQLCipher library. sigq decrypts SQLCipher 4 pages itself (`internal/sqlcipher`) and hands
+the plaintext to SQLite compiled to WebAssembly ([ncruces/go-sqlite3](https://github.com/ncruces/go-sqlite3)).
+It never writes to Signal's directory, not even a `-shm` file, and applies committed transactions that Signal still
+holds in `db.sqlite-wal`. Tested on macOS against a real Signal Desktop database while Signal was running.
 
-## Build (macOS)
+## Install
 
 ```sh
-brew install sqlcipher just
-just            # -> bin/sigq
-just test
-just run chats --since 3d
-just install    # -> ~/bin/sigq
+go install github.com/gwillem/sigq/cmd/sigq@latest   # needs Go 1.26
 ```
 
-sigq is built with cgo against Homebrew's SQLCipher (mattn/go-sqlite3 with the `libsqlite3` tag).
-At startup it checks that SQLCipher, not plain SQLite, is linked in, and that the SQLite version is at least 3.38.
-`sigq version` prints both versions.
-
 The first time it runs, macOS asks whether `sigq` may read the keychain item "Signal Safe Storage".
-Choose "Always Allow".
+Choose "Always Allow". macOS ties that choice to the binary's signature, so after each reinstall it asks again.
+
+## Development
+
+```sh
+brew install just
+just            # -> bin/sigq (pure Go)
+just test
+just run chats --since 3d
+```
+
+The cgo backend (mattn/go-sqlite3 against Homebrew's SQLCipher) builds with `-tags cgo_sqlcipher`:
+`brew install sqlcipher`, then `just build-cgo` / `just test-cgo`. It is the reference for `just parity`, which
+runs 24 commands with both binaries and compares the output, and `cmd/gen` needs it to write test databases.
 
 ## Usage
 
@@ -31,7 +38,7 @@ sigq chats [filter] [--since 3d]                 # chats by last activity, newes
 sigq read   --chat "Groep X" --since 7d          # all messages in a period (oldest first)
 sigq read   --chat "Groep X" --limit 100         # the 100 newest messages
 sigq search "factuur" [--chat X] [--since 90d]   # newest 50 hits (--limit N for more)
-sigq version                                     # linked SQLite / SQLCipher versions
+sigq version                                     # sigq and SQLite versions
 ```
 
 Times: `7d`, `12h`, `2w` or `2026-12-01`. Short forms: `-c` chat, `-s` since, `-u` until, `-n` limit.
@@ -51,7 +58,10 @@ For Signal questions, use the `sigq` CLI (chats / read / search; see `sigq -h`).
 Run `sigq chats <name>` first to find the right chat, then `sigq read --chat ... --since ...`.
 ```
 
-## Measurements (2-vCPU Linux cloud VM, SQLite 3.54.1 / SQLCipher 4.21.0)
+## Measurements
+
+On a real database (MacBook, pure Go): `read --chat X --since 7d` takes ~30 ms in total, most of it opening the database.
+On a synthetic 1M-message database (2-vCPU Linux VM, cgo build):
 
 | Query | Time |
 |---|---|
@@ -60,30 +70,30 @@ Run `sigq chats <name>` first to find the right chat, then `sigq read --chat ...
 | `search` across all chats, rare word, past year | ~0.6 s |
 | `search` across all chats, rare word, all history (full scan of 1 GB) | ~2.8 s |
 
-Opening the database and getting the key takes about 5 ms. Within one chat, sigq uses Signal's
-`messages_conversation` index. Across all chats, it walks `messages_receipt` (sent_at) newest-first and stops at `--limit`.
+Within one chat, sigq uses Signal's `messages_conversation` index. Across all chats, it walks `messages_receipt`
+(sent_at) newest-first and stops at `--limit`.
 
 ## How it works
 
 - **Key:** `config.json` → `encryptedKey` (`v10` + AES-128-CBC, PBKDF2-SHA1(keychain password, "saltysalt", 1003)).
   The keychain password comes from `security find-generic-password -ws "Signal Safe Storage"`.
   See `internal/sigkey`. Linux (`v11`/libsecret, `v10`/"peanuts") is implemented but untested.
-- **Opening:** raw hex key (`x'…'`), so no PBKDF2 on open. The key is set through `sqlite3_auto_extension`,
-  because mattn/go-sqlite3 runs schema-reading PRAGMAs before its ConnectHook (`internal/sqldb`).
-- **Read-only:** `mode=ro` + `PRAGMA query_only`. Nothing is written to disk.
+- **Decryption:** `internal/sqlcipher` checks each page's HMAC-SHA512 and decrypts it with AES-256-CBC, and applies
+  the committed frames of `db.sqlite-wal`. SQLite sees an unencrypted database without a WAL. Design and tests:
+  [docs/pure-go.md](docs/pure-go.md).
+- **Consistency:** Signal may write while sigq reads. sigq compares size and mtime of `db.sqlite` and its WAL before
+  and after a command and runs it again (at most 3 times) if they changed.
 
 ## Open points
 
-1. **Test on a real database.** Especially reading while Signal Desktop is running (WAL).
-2. **Full-text search over all history in under 1 s:** use Signal's own `messages_fts`. It needs Signal's tokenizer
-   ([Signal-FTS5-Extension](https://github.com/signalapp/Signal-FTS5-Extension), Rust), linked in through cgo.
-3. Long messages (> ~2 KB) are cut off in `body`. The full text sits in an encrypted attachment and is not read yet.
-4. Windows (DPAPI) is not supported.
-5. Pure-Go build without cgo: see [docs/pure-go.md](docs/pure-go.md) for requirements and plan.
+1. **Full-text search over all history in under 1 s:** use Signal's own `messages_fts`. It needs a port of Signal's
+   tokenizer ([Signal-FTS5-Extension](https://github.com/signalapp/Signal-FTS5-Extension)); see docs/pure-go.md §8.
+2. Long messages (> ~2 KB) are cut off in `body`. The full text sits in an encrypted attachment and is not read yet.
+3. Windows (DPAPI) is not supported. Linux key retrieval is implemented but untested.
 
 ## Test data
 
 ```sh
-just testdata   # synthetic encrypted DB in testdata/Signal (~1 GB, ~30 s)
+just testdata   # synthetic encrypted DB in testdata/Signal (~1 GB, ~30 s; needs sqlcipher)
 just bench
 ```

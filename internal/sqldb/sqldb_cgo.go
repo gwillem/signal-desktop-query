@@ -1,4 +1,4 @@
-//go:build cgo && !purego
+//go:build cgo_sqlcipher
 
 // Package sqldb opens a Signal Desktop database. This file is the cgo
 // backend (mattn/go-sqlite3 linked against SQLCipher); sqldb_purego.go is

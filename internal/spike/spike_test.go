@@ -21,7 +21,7 @@ import (
 	_ "github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/vfs/readervfs"
 
-	"sigq/internal/sigkey"
+	"github.com/gwillem/sigq/internal/sigkey"
 )
 
 const pageSize, reserve = 4096, 80

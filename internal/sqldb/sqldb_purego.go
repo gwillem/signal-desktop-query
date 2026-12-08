@@ -1,4 +1,4 @@
-//go:build !cgo || purego
+//go:build !cgo_sqlcipher
 
 // Package sqldb opens a Signal Desktop database. This file is the pure-Go
 // backend: ncruces/go-sqlite3 reads the plaintext that sqlcipher.Reader
@@ -16,7 +16,7 @@ import (
 	"github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/vfs/readervfs"
 
-	"sigq/internal/sqlcipher"
+	"github.com/gwillem/sigq/internal/sqlcipher"
 )
 
 var vfsSeq atomic.Int64
