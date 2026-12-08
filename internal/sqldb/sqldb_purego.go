@@ -16,7 +16,7 @@ import (
 	"github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/vfs/readervfs"
 
-	"github.com/gwillem/sigq/internal/sqlcipher"
+	"github.com/gwillem/signal-desktop-query/internal/sqlcipher"
 )
 
 var vfsSeq atomic.Int64
@@ -40,7 +40,7 @@ func Open(path, key string, readOnly bool) (*sql.DB, error) {
 		return nil, err
 	}
 	// readervfs names are global; give each Open its own.
-	name := fmt.Sprintf("sigq-%d.db", vfsSeq.Add(1))
+	name := fmt.Sprintf("sq-%d.db", vfsSeq.Add(1))
 	readervfs.Create(name, r)
 	c, err := (&driver.SQLite{}).OpenConnector("file:" + name + "?vfs=reader")
 	if err != nil {
@@ -76,6 +76,6 @@ func Versions(db *sql.DB) (sqlite, cipher string, err error) {
 }
 
 // NeedsStableRun is true: Signal may write db.sqlite while sqlcipher.Reader
-// reads it, so cmd/sigq buffers a command's output and runs it again if the
+// reads it, so cmd/sq buffers a command's output and runs it again if the
 // database changed (see runStable).
 const NeedsStableRun = true

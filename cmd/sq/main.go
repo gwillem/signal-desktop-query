@@ -1,9 +1,9 @@
-// sigq: fast, read-only, on-demand queries against the Signal Desktop database.
+// sq: fast, read-only, on-demand queries against the Signal Desktop database.
 //
-//	sigq chats  [filter] [--since 7d] [--until DATE] [--limit N]
-//	sigq read   --chat NAME [--since 7d] [--until DATE] [--limit N]
-//	sigq search TEXT [--chat NAME] [--since 30d] [--limit N]
-//	sigq version
+//	sq chats  [filter] [--since 7d] [--until DATE] [--limit N]
+//	sq read   --chat NAME [--since 7d] [--until DATE] [--limit N]
+//	sq search TEXT [--chat NAME] [--since 30d] [--limit N]
+//	sq version
 //
 // Output is compact text (one line per message) meant to be read by Claude.
 package main
@@ -28,8 +28,8 @@ import (
 
 	"github.com/jessevdk/go-flags"
 
-	"github.com/gwillem/sigq/internal/sigkey"
-	"github.com/gwillem/sigq/internal/sqldb"
+	"github.com/gwillem/signal-desktop-query/internal/sigkey"
+	"github.com/gwillem/signal-desktop-query/internal/sqldb"
 )
 
 const timeFmt = "2006-01-02 15:04"
@@ -126,7 +126,7 @@ func runStable(path string, stdout, stderr io.Writer, run func(o, e io.Writer) e
 func main() {
 	opts.Dir = defaultDir()
 	log.SetFlags(0)
-	log.SetPrefix("sigq: ")
+	log.SetPrefix("sq: ")
 	p := flags.NewParser(&opts, flags.Default)
 	p.CommandHandler = func(cmd flags.Commander, args []string) error {
 		if !opts.Verbose {
@@ -157,7 +157,7 @@ func main() {
 		{"chats", "List chats, most recently active first", &chatsCmd{}},
 		{"read", "Print messages of one chat (oldest first; --limit N gives the newest N)", &readCmd{}},
 		{"search", "Search message text, newest first (default --limit 50)", &searchCmd{}},
-		{"version", "Print the sigq, SQLite and SQLCipher versions", &versionCmd{}},
+		{"version", "Print the sq, SQLite and SQLCipher versions", &versionCmd{}},
 	} {
 		if _, err := p.AddCommand(c.name, c.short, "", c.data); err != nil {
 			panic(err)
@@ -464,16 +464,16 @@ func (c *searchCmd) Execute([]string) error {
 	return runMessages(c.rangeOpts, c.Chat, strings.Join(c.Args.Text, " "))
 }
 
-// sigqVersion returns the module version that go install stamped, or
+// sqVersion returns the module version that go install stamped, or
 // "devel" for a local build without one.
-func sigqVersion() string {
+func sqVersion() string {
 	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
 		return bi.Main.Version
 	}
 	return "devel"
 }
 
-// Execute prints the sigq version and the linked library versions.
+// Execute prints the sq version and the linked library versions.
 func (versionCmd) Execute([]string) error {
 	s, err := open()
 	if err != nil {
@@ -483,7 +483,7 @@ func (versionCmd) Execute([]string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "sigq %s, SQLite %s, SQLCipher %s\n", sigqVersion(), v, c)
+	_, err = fmt.Fprintf(stdout, "sq %s, SQLite %s, SQLCipher %s\n", sqVersion(), v, c)
 	return err
 }
 

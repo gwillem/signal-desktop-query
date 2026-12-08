@@ -1,7 +1,7 @@
-# Pure-Go (non-cgo) sigq: specification
+# Pure-Go (non-cgo) sq: specification
 
 Status: scope B (no full-text search). Phases 1–4 done: pure Go is the default build; cgo + SQLCipher is opt-in (`-tags cgo_sqlcipher`).
-This adds a second backend that needs no C toolchain and no system library, so `CGO_ENABLED=0 go build ./cmd/sigq`
+This adds a second backend that needs no C toolchain and no system library, so `CGO_ENABLED=0 go build ./cmd/sq`
 gives one static binary per platform.
 
 ## 1. Facts checked on the real database (2026-12-07)
@@ -34,7 +34,7 @@ The full scan is as fast as cgo, so full-text search is not needed for speed at 
 - **F2.** Uses the key from `internal/sigkey` (unchanged).
 - **F3.** Sees every transaction Signal Desktop has committed at open time, including frames still in `db.sqlite-wal` (§5).
 - **F4.** Never writes, locks or creates files in Signal's directory (no `-shm`, no checkpoints, no journal). The cgo backend does not meet this: with a WAL, SQLite opens (and if missing creates) `db.sqlite-shm` read-write and takes shm locks even with `mode=ro`; `readonly_shm=1` fails without an existing `-shm`, and `immutable=1` ignores the WAL. Accepted: since phase 4 cgo is opt-in (`-tags cgo_sqlcipher`), the default build meets F4.
-- **N1.** `CGO_ENABLED=0 go build ./cmd/sigq` works for darwin/arm64, darwin/amd64 and linux/amd64.
+- **N1.** `CGO_ENABLED=0 go build ./cmd/sq` works for darwin/arm64, darwin/amd64 and linux/amd64.
 - **N2.** On the real database: open + key < 50 ms, `read --chat X --since 7d` < 50 ms, full-history `search` < 1 s.
 - **N3.** Every page's HMAC is checked in constant time. A failing page is an error, never returned data. There is no option to skip the check.
 - **N4.** Crypto only from the Go standard library (`crypto/aes`, `crypto/cipher`, `crypto/hmac`, `crypto/sha512`, `crypto/pbkdf2`).
@@ -47,10 +47,10 @@ Out of scope: writing, re-keying, cipher settings other than SQLCipher 4 default
 ```
 internal/sqlcipher/   pure Go, no SQLite import. Page decryption + WAL replay.
 internal/sqldb/       Open(path, key string, readOnly bool) (*sql.DB, error); Versions(*sql.DB) (sqlite, cipher string, err error)
-  stamp.go            no build tag: Stamp/TakeStamp (§5); cmd/sigq uses it when NeedsStableRun (pure Go)
+  stamp.go            no build tag: Stamp/TakeStamp (§5); cmd/sq uses it when NeedsStableRun (pure Go)
   sqldb_cgo.go        build tag: cgo_sqlcipher    (the original backend)
   sqldb_purego.go     build tag: !cgo_sqlcipher   (default: ncruces driver + readervfs + sqlcipher.Reader)
-cmd/sigq/             buffers command output and retries on a changed Stamp (§5)
+cmd/sq/             buffers command output and retries on a changed Stamp (§5)
 ```
 
 `internal/sqlcipher`:
@@ -83,7 +83,7 @@ cannot write; `cmd/gen` keeps using cgo). `Versions` returns `cipher = "pure-go"
 - Plaintext page: page 1 = `"SQLite format 3\x00"` + decrypted data; other pages = decrypted data; then 80 zero bytes.
 - In plaintext page 1, set bytes 18 and 19 to 1 (WAL → legacy), so SQLite never looks for `-wal` or `-shm`.
 - At Open: page 1 must pass the HMAC check and decrypt to page size 4096 (bytes 16–17) and reserve 80 (byte 20). Otherwise `ErrWrongKey`.
-- No page cache in the reader. SQLite's page cache (sigq sets `cache_size = -65536`) is enough, as the spike showed.
+- No page cache in the reader. SQLite's page cache (sq sets `cache_size = -65536`) is enough, as the spike showed.
 
 ## 5. WAL replay and a running Signal
 
@@ -115,7 +115,7 @@ func TakeStamp(path string) (Stamp, error)
 func (s Stamp) Equal(o Stamp) bool
 ```
 
-Consistency (`cmd/sigq`, pure-Go backend only; cgo gets a consistent snapshot from SQLite's WAL locks and runs once,
+Consistency (`cmd/sq`, pure-Go backend only; cgo gets a consistent snapshot from SQLite's WAL locks and runs once,
 unbuffered): `TakeStamp` before Open and again after the command. If anything changed, discard the output and any error
 and run the command again (at most 3 times), then fail with "kept changing" plus the last error. An error with
 unchanged stamps (a `PageError` then means corruption) is reported at once. A checkpoint rewrites pages of `db.sqlite` in place, so pages read during one can
@@ -143,7 +143,7 @@ Tests that must exist and pass with `CGO_ENABLED=0` (written before the code, fr
 - **T6** WAL fixtures: `wal-committed` shows the rows written after the last checkpoint (same counts as the cgo backend); `wal-tail` does not show the uncommitted rows; `wal-stale` equals the main file alone; a WAL with a bad header checksum is ignored. `runStable`: a database whose stamp changes during a run → the command runs again.
 - **T7** no file is created or changed in the fixture directory (compare names, sizes and mtimes before and after).
 - **T8** fuzz `ReadAt` on random page bytes: no panic.
-- **Parity** `just parity`: run a fixed list of 20 `sigq` commands with both binaries against a fixture made by `just testdata`, and `diff` the output. Must be empty.
+- **Parity** `just parity`: run a fixed list of 20 `sq` commands with both binaries against a fixture made by `just testdata`, and `diff` the output. Must be empty.
 
 ## 7. Phases
 
@@ -151,10 +151,10 @@ Each phase is one PR. `just build` stays cgo until phase 4.
 
 | # | Deliverable | Done when |
 |---|---|---|
-| 1 | `internal/sqlcipher` without WAL, `sqldb` split by build tag, stamps + retry in `cmd/sigq`, `just build-purego`, `just parity`, fixture `plain.db`. Interim: a non-empty WAL gives a stderr warning | T1–T5, T7, T8 pass with `CGO_ENABLED=0`; `just parity` empty on `just testdata` |
+| 1 | `internal/sqlcipher` without WAL, `sqldb` split by build tag, stamps + retry in `cmd/sq`, `just build-purego`, `just parity`, fixture `plain.db`. Interim: a non-empty WAL gives a stderr warning | T1–T5, T7, T8 pass with `CGO_ENABLED=0`; `just parity` empty on `just testdata` |
 | 2 | WAL replay (§5), `gen --keep-wal`, WAL fixtures; remove the interim warning | T3 (WAL part) and T6 pass; `just parity` empty on a test DB with an open WAL |
 | 3 | Real-database check | `just parity` on the real data dir, Signal running, 24 commands: empty diff, no HMAC errors, N2 timings met |
-| 4 | Default switch | `just build` and `go install github.com/gwillem/sigq/cmd/sigq@latest` = pure Go; cgo behind `-tags cgo_sqlcipher`. No release binaries: users build with `go install` |
+| 4 | Default switch | `just build` and `go install github.com/gwillem/signal-desktop-query/cmd/sq@latest` = pure Go; cgo behind `-tags cgo_sqlcipher`. No release binaries: users build with `go install` |
 
 ## 8. Later: full-text search
 

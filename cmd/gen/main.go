@@ -20,8 +20,8 @@ import (
 
 	"github.com/jessevdk/go-flags"
 
-	"github.com/gwillem/sigq/internal/sigkey"
-	"github.com/gwillem/sigq/internal/sqldb"
+	"github.com/gwillem/signal-desktop-query/internal/sigkey"
+	"github.com/gwillem/signal-desktop-query/internal/sqldb"
 )
 
 var words = strings.Fields(`de het een en van ik je dat is niet op te met voor

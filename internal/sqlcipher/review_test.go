@@ -51,7 +51,7 @@ func TestWALPagesMissingEverywhere(t *testing.T) {
 	tWantPageError(t, err, 151, -1)
 }
 
-// A WAL with a valid header checksum but a version or page size sigq does not
+// A WAL with a valid header checksum but a version or page size sq does not
 // know is an error, as in SQLite, never a silent fallback to older data.
 func TestWALUnknownFormat(t *testing.T) {
 	for name, edit := range map[string]func([]byte){

@@ -1,4 +1,4 @@
-module github.com/gwillem/sigq
+module github.com/gwillem/signal-desktop-query
 
 go 1.26.0
 

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gwillem/sigq/internal/sqlcipher"
+	"github.com/gwillem/signal-desktop-query/internal/sqlcipher"
 )
 
 func TestParseWhen(t *testing.T) {
@@ -218,8 +218,8 @@ func TestRunStableStampFailsAfter(t *testing.T) {
 	}
 }
 
-func TestSigqVersion(t *testing.T) {
-	if v := sigqVersion(); v == "" {
+func TestSqVersion(t *testing.T) {
+	if v := sqVersion(); v == "" {
 		t.Error("empty version")
 	}
 }

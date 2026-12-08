@@ -1,4 +1,4 @@
-# sigq is pure Go by default (`just`, `go install`). The cgo backend, linked
+# sq is pure Go by default (`just`, `go install`). The cgo backend, linked
 # against a system SQLCipher, builds with -tags cgo_sqlcipher; it is the
 # reference for `just parity`, and cmd/gen needs it to write test databases.
 #   macOS: brew install sqlcipher && just build-cgo
@@ -6,7 +6,7 @@
 #
 # mattn/go-sqlite3's libsqlite3 tag always adds -lsqlite3. To make sure every
 # SQLite symbol comes from SQLCipher, .build/lib holds a libsqlite3 symlink to
-# libsqlcipher and is searched first. sigq also checks at runtime
+# libsqlcipher and is searched first. sq also checks at runtime
 # (PRAGMA cipher_version) that SQLCipher is really linked in.
 
 sqlcipher := `brew --prefix sqlcipher 2>/dev/null || true`
@@ -21,13 +21,13 @@ export CGO_CFLAGS  := "-DSQLITE_HAS_CODEC -I" + sqlcipher + "/include/sqlcipher 
 export CGO_LDFLAGS := "-L" + linkdir + " -L" + sqlcipher + "/lib"
 ldflags   := "-extldflags=-Wl,-rpath," + sqlcipher + "/lib"
 
-# Build bin/sigq (pure Go, no SQLCipher needed)
+# Build bin/sq (pure Go, no SQLCipher needed)
 build: deps
-    CGO_ENABLED=0 go build -o bin/sigq ./cmd/sigq
+    CGO_ENABLED=0 go build -o bin/sq ./cmd/sq
 
-# Build bin/sigq-cgo against SQLCipher
+# Build bin/sq-cgo against SQLCipher
 build-cgo: check-sqlcipher deps
-    go build -tags "{{tags}}" -ldflags "{{ldflags}}" -o bin/sigq-cgo ./cmd/sigq
+    go build -tags "{{tags}}" -ldflags "{{ldflags}}" -o bin/sq-cgo ./cmd/sq
 
 # Compare cgo and pure-Go output on the same database. Real DB: just parity "$HOME/Library/Application Support/Signal" ""
 parity dir="testdata/Signal" password="test-keychain-password": build build-cgo
@@ -37,7 +37,7 @@ parity dir="testdata/Signal" password="test-keychain-password": build build-cgo
     out=$(mktemp -d)
     # Chat names: from the DB itself, so the list works on real data too.
     chats=()
-    while IFS= read -r c; do chats+=("$c"); done < <(./bin/sigq-cgo --dir "$dir" --password "$pw" chats -n 3 | cut -f3)
+    while IFS= read -r c; do chats+=("$c"); done < <(./bin/sq-cgo --dir "$dir" --password "$pw" chats -n 3 | cut -f3)
     [ ${#chats[@]} -gt 0 ] || { echo "no chats found in $dir"; exit 1; }
     cmds=(
       "chats" "chats -n 20" "chats --since 2w" "chats --until 2025-01-01 -n 50" "chats a"
@@ -57,8 +57,8 @@ parity dir="testdata/Signal" password="test-keychain-password": build build-cgo
         read -ra a1 <<< "$pre"; read -ra a2 <<< "$tail"
         args=(${a1[@]+"${a1[@]}"} "--chat=$name" ${a2[@]+"${a2[@]}"}) # bash 3.2: empty array + set -u
       fi
-      ./bin/sigq-cgo --dir "$dir" --password "$pw" "${args[@]}" > "$out/cgo.$i" 2>&1; echo "exit $?" >> "$out/cgo.$i"
-      ./bin/sigq     --dir "$dir" --password "$pw" "${args[@]}" > "$out/pure.$i" 2>&1; echo "exit $?" >> "$out/pure.$i"
+      ./bin/sq-cgo --dir "$dir" --password "$pw" "${args[@]}" > "$out/cgo.$i" 2>&1; echo "exit $?" >> "$out/cgo.$i"
+      ./bin/sq     --dir "$dir" --password "$pw" "${args[@]}" > "$out/pure.$i" 2>&1; echo "exit $?" >> "$out/pure.$i"
       grep -q '^exit 0$' "$out/cgo.$i" || { echo "FAIL ${args[*]}: $(head -1 "$out/cgo.$i")"; fail=1; continue; }
       if cmp -s "$out/cgo.$i" "$out/pure.$i"; then
         echo "ok   ($(($(wc -l < "$out/cgo.$i") - 1)) lines) ${args[*]}"
@@ -82,15 +82,15 @@ bench: build
     #!/usr/bin/env bash
     set -euo pipefail
     P=test-keychain-password; D=testdata/Signal
-    ./bin/sigq --dir $D --password $P version
-    ./bin/sigq --dir $D --password $P -v read --chat "Groep 8" --since 7d > /dev/null
-    ./bin/sigq --dir $D --password $P -v search "factuur offerte" > /dev/null
-    ./bin/sigq --dir $D --password $P -v search xyzzy --since 52w > /dev/null
+    ./bin/sq --dir $D --password $P version
+    ./bin/sq --dir $D --password $P -v read --chat "Groep 8" --since 7d > /dev/null
+    ./bin/sq --dir $D --password $P -v search "factuur offerte" > /dev/null
+    ./bin/sq --dir $D --password $P -v search xyzzy --since 52w > /dev/null
 
-# Build and run sigq, e.g. `just run chats --since 3d`
+# Build and run sq, e.g. `just run chats --since 3d`
 [positional-arguments]
 run *args: build
-    ./bin/sigq "$@"
+    ./bin/sq "$@"
 
 # Run tests (pure Go)
 test: deps
@@ -100,9 +100,9 @@ test: deps
 test-cgo: check-sqlcipher deps
     go test -tags "{{tags}}" -ldflags "{{ldflags}}" ./...
 
-# Install to $GOBIN (same as go install github.com/gwillem/sigq/cmd/sigq@latest)
+# Install to $GOBIN (same as go install github.com/gwillem/signal-desktop-query/cmd/sq@latest)
 install: deps
-    CGO_ENABLED=0 go install ./cmd/sigq
+    CGO_ENABLED=0 go install ./cmd/sq
 
 # Create go.sum if it is missing
 deps:

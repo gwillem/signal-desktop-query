@@ -1,10 +1,10 @@
-# sigq
+# signal-desktop-query
 
-Fast, read-only, on-demand search in your local Signal Desktop database, meant to be called by Claude Code.
+`sq`: fast, read-only, on-demand search in your local Signal Desktop database, meant to be called by Claude Code.
 A Go rewrite of the read path of [Sealjay/mcp-signal](https://github.com/Sealjay/mcp-signal), which loads the
-whole database into memory on every call. sigq runs targeted SQL against Signal's own indexes instead.
+whole database into memory on every call. sq runs targeted SQL against Signal's own indexes instead.
 
-Pure Go: no cgo, no SQLCipher library. sigq decrypts SQLCipher 4 pages itself (`internal/sqlcipher`) and hands
+Pure Go: no cgo, no SQLCipher library. sq decrypts SQLCipher 4 pages itself (`internal/sqlcipher`) and hands
 the plaintext to SQLite compiled to WebAssembly ([ncruces/go-sqlite3](https://github.com/ncruces/go-sqlite3)).
 It never writes to Signal's directory, not even a `-shm` file, and applies committed transactions that Signal still
 holds in `db.sqlite-wal`. Tested on macOS against a real Signal Desktop database while Signal was running.
@@ -12,17 +12,17 @@ holds in `db.sqlite-wal`. Tested on macOS against a real Signal Desktop database
 ## Install
 
 ```sh
-go install github.com/gwillem/sigq/cmd/sigq@latest   # needs Go 1.26
+go install github.com/gwillem/signal-desktop-query/cmd/sq@latest   # needs Go 1.26
 ```
 
-The first time it runs, macOS asks whether `sigq` may read the keychain item "Signal Safe Storage".
+The first time it runs, macOS asks whether `sq` may read the keychain item "Signal Safe Storage".
 Choose "Always Allow". macOS ties that choice to the binary's signature, so after each reinstall it asks again.
 
 ## Development
 
 ```sh
 brew install just
-just            # -> bin/sigq (pure Go)
+just            # -> bin/sq (pure Go)
 just test
 just run chats --since 3d
 ```
@@ -34,28 +34,28 @@ runs 24 commands with both binaries and compares the output, and `cmd/gen` needs
 ## Usage
 
 ```
-sigq chats [filter] [--since 3d]                 # chats by last activity, newest first
-sigq read   --chat "Groep X" --since 7d          # all messages in a period (oldest first)
-sigq read   --chat "Groep X" --limit 100         # the 100 newest messages
-sigq search "factuur" [--chat X] [--since 90d]   # newest 50 hits (--limit N for more)
-sigq version                                     # sigq and SQLite versions
+sq chats [filter] [--since 3d]                 # chats by last activity, newest first
+sq read   --chat "Groep X" --since 7d          # all messages in a period (oldest first)
+sq read   --chat "Groep X" --limit 100         # the 100 newest messages
+sq search "factuur" [--chat X] [--since 90d]   # newest 50 hits (--limit N for more)
+sq version                                     # sq and SQLite versions
 ```
 
 Times: `7d`, `12h`, `2w` or `2026-12-01`. Short forms: `-c` chat, `-s` since, `-u` until, `-n` limit.
 Options for all commands: `--json` (`-j`), `--verbose` (`-v`, timings on stderr), `--dir`, `--password`.
-`sigq <command> -h` shows all options. Long options take two dashes.
-`--chat` takes an exact name or a unique part of one. If several chats match, sigq lists them.
+`sq <command> -h` shows all options. Long options take two dashes.
+`--chat` takes an exact name or a unique part of one. If several chats match, sq lists them.
 Times shown and filtered are `sent_at`; Signal's `received_at` is a counter and is far off for older messages.
 
 Environment: `SIGNAL_DATA_DIR` (default `~/Library/Application Support/Signal`, Linux `$XDG_CONFIG_HOME/Signal`); `SIGNAL_DB_KEY` (hex key, skips the keychain).
 
 ## Claude Code
 
-Put `sigq` on your PATH and add to `~/.claude/CLAUDE.md`:
+Put `sq` on your PATH and add to `~/.claude/CLAUDE.md`:
 
 ```
-For Signal questions, use the `sigq` CLI (chats / read / search; see `sigq -h`).
-Run `sigq chats <name>` first to find the right chat, then `sigq read --chat ... --since ...`.
+For Signal questions, use the `sq` CLI (chats / read / search; see `sq -h`).
+Run `sq chats <name>` first to find the right chat, then `sq read --chat ... --since ...`.
 ```
 
 ## Measurements
@@ -70,7 +70,7 @@ On a synthetic 1M-message database (2-vCPU Linux VM, cgo build):
 | `search` across all chats, rare word, past year | ~0.6 s |
 | `search` across all chats, rare word, all history (full scan of 1 GB) | ~2.8 s |
 
-Within one chat, sigq uses Signal's `messages_conversation` index. Across all chats, it walks `messages_receipt`
+Within one chat, sq uses Signal's `messages_conversation` index. Across all chats, it walks `messages_receipt`
 (sent_at) newest-first and stops at `--limit`.
 
 ## How it works
@@ -81,7 +81,7 @@ Within one chat, sigq uses Signal's `messages_conversation` index. Across all ch
 - **Decryption:** `internal/sqlcipher` checks each page's HMAC-SHA512 and decrypts it with AES-256-CBC, and applies
   the committed frames of `db.sqlite-wal`. SQLite sees an unencrypted database without a WAL. Design and tests:
   [docs/pure-go.md](docs/pure-go.md).
-- **Consistency:** Signal may write while sigq reads. sigq compares size and mtime of `db.sqlite` and its WAL before
+- **Consistency:** Signal may write while sq reads. sq compares size and mtime of `db.sqlite` and its WAL before
   and after a command and runs it again (at most 3 times) if they changed.
 
 ## Open points

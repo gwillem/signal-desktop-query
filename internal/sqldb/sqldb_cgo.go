@@ -15,23 +15,23 @@ package sqldb
 // mattn/go-sqlite3 runs PRAGMAs that read the schema before its ConnectHook,
 // which fails on an encrypted file. An auto extension runs inside
 // sqlite3_open_v2 itself, so the key is set before anything touches the file.
-static char *sigq_key = 0;
+static char *sq_key = 0;
 
 // Declared here too, in case sqlite3.h comes from plain SQLite: linking then
 // fails loudly instead of silently opening without encryption.
 int sqlite3_key(sqlite3 *db, const void *pKey, int nKey);
 
-static int sigq_keyhook(sqlite3 *db, char **pzErrMsg, const void *pApi) {
-	// Keep SQLCipher's own error logging off stderr; sigq reports errors itself.
+static int sq_keyhook(sqlite3 *db, char **pzErrMsg, const void *pApi) {
+	// Keep SQLCipher's own error logging off stderr; sq reports errors itself.
 	sqlite3_exec(db, "PRAGMA cipher_log_level = NONE", 0, 0, 0);
-	if (sigq_key) return sqlite3_key(db, sigq_key, (int)strlen(sigq_key));
+	if (sq_key) return sqlite3_key(db, sq_key, (int)strlen(sq_key));
 	return SQLITE_OK;
 }
 
-static int sigq_set_key(const char *key) {
-	if (sigq_key) { memset(sigq_key, 0, strlen(sigq_key)); free(sigq_key); }
-	sigq_key = strdup(key);
-	return sqlite3_auto_extension((void (*)(void))sigq_keyhook);
+static int sq_set_key(const char *key) {
+	if (sq_key) { memset(sq_key, 0, strlen(sq_key)); free(sq_key); }
+	sq_key = strdup(key);
+	return sqlite3_auto_extension((void (*)(void))sq_keyhook);
 }
 */
 import "C"
@@ -52,7 +52,7 @@ func Open(path, key string, readOnly bool) (*sql.DB, error) {
 		return nil, fmt.Errorf("unexpected key format (want 64 hex characters)")
 	}
 	ck := C.CString("x'" + key + "'")
-	rc := C.sigq_set_key(ck)
+	rc := C.sq_set_key(ck)
 	C.free(unsafe.Pointer(ck))
 	if rc != C.SQLITE_OK {
 		return nil, fmt.Errorf("registering key hook failed (rc=%d)", int(rc))
@@ -115,5 +115,5 @@ func Versions(db *sql.DB) (sqlite, cipher string, err error) {
 }
 
 // NeedsStableRun is false: SQLite's WAL locks give each read transaction a
-// consistent snapshot, so cmd/sigq runs a command once, without buffering.
+// consistent snapshot, so cmd/sq runs a command once, without buffering.
 const NeedsStableRun = false

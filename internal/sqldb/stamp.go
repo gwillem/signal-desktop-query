@@ -11,7 +11,7 @@ import (
 var hexKeyRE = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 // Stamp records size and mtime of a database file and its -wal file, to
-// detect that Signal wrote to the database while sigq was reading it.
+// detect that Signal wrote to the database while sq was reading it.
 type Stamp struct {
 	size, walSize   int64
 	mtime, walMtime time.Time
