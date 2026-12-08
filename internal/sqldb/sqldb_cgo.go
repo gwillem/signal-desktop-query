@@ -115,5 +115,5 @@ func Versions(db *sql.DB) (sqlite, cipher string, err error) {
 }
 
 // NeedsStableRun is false: SQLite's WAL locks give each read transaction a
-// consistent snapshot, so cmd/sigq runs a command once and streams its output.
+// consistent snapshot, so cmd/sigq runs a command once, without buffering.
 const NeedsStableRun = false

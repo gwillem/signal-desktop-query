@@ -6,6 +6,6 @@
 - CLI uses go-flags: long options take `--` only (`-since` parses as `-s ince`).
 - Two backends in internal/sqldb: `sqldb_cgo.go` (cgo && !purego) and `sqldb_purego.go` (ncruces + readervfs over internal/sqlcipher.Reader). Test pure Go with `CGO_ENABLED=0 go test ./...`; compare with `just parity [dir] [password]`.
 - Signal leaves committed transactions in `db.sqlite-wal` for minutes when idle: the pure-Go reader must replay the WAL (docs/pure-go.md §5).
-- cmd/sigq writes command output via the `stdout`/`stderr` vars, never os.Stdout directly: in pure Go (`sqldb.NeedsStableRun`) runStable buffers and retries when the DB changes mid-run. cgo runs once and streams (SQLite WAL locks give a snapshot); wrapping cgo in runStable made it fail while Signal writes.
+- cmd/sigq writes command output via the `stdout`/`stderr` vars, never os.Stdout directly: in pure Go (`sqldb.NeedsStableRun`) runStable buffers and retries when the DB changes mid-run. cgo runs once, unbuffered (SQLite WAL locks give a snapshot); in runStable, cgo could fail ("kept changing") while Signal writes.
 - Key is fetched once per process (`dbKey`): each keychain lookup can prompt.
 - cgo backend opens/creates `db.sqlite-shm` read-write even with `mode=ro` (spec F4); only the pure-Go backend leaves Signal's files alone.

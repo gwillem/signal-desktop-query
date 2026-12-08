@@ -115,12 +115,12 @@ func TakeStamp(path string) (Stamp, error)
 func (s Stamp) Equal(o Stamp) bool
 ```
 
-Consistency (`cmd/sigq`, pure-Go backend only; cgo gets a consistent snapshot from SQLite's WAL locks and streams its
-output): `TakeStamp` before Open and again after the command. If anything changed, discard the output and any error
+Consistency (`cmd/sigq`, pure-Go backend only; cgo gets a consistent snapshot from SQLite's WAL locks and runs once,
+unbuffered): `TakeStamp` before Open and again after the command. If anything changed, discard the output and any error
 and run the command again (at most 3 times), then fail with "kept changing" plus the last error. An error with
 unchanged stamps (a `PageError` then means corruption) is reported at once. A checkpoint rewrites pages of `db.sqlite` in place, so pages read during one can
 each pass the HMAC check and still not belong together; this check catches that. Commands buffer their output and
-print only after the check passes, so pure-Go output does not stream (`read | head` waits for the whole result).
+print only after the check passes. (`query` collects all rows before printing anyway, in both backends.)
 
 ## 6. Test fixtures and tests
 
