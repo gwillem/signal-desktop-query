@@ -1,13 +1,9 @@
 # signal-desktop-query
 
-`sq`: fast, read-only, on-demand search in your local Signal Desktop database, meant to be called by Claude Code.
-A Go rewrite of the read path of [Sealjay/mcp-signal](https://github.com/Sealjay/mcp-signal), which loads the
-whole database into memory on every call. sq runs targeted SQL against Signal's own indexes instead.
+`sq`: fast, read-only, on-demand search in your local Signal Desktop database, for agents. 
 
-Pure Go: no cgo, no SQLCipher library. sq decrypts SQLCipher 4 pages itself (`internal/sqlcipher`) and hands
-the plaintext to SQLite compiled to WebAssembly ([ncruces/go-sqlite3](https://github.com/ncruces/go-sqlite3)).
-It never writes to Signal's directory, not even a `-shm` file, and applies committed transactions that Signal still
-holds in `db.sqlite-wal`. Tested on macOS against a real Signal Desktop database while Signal was running.
+> [!CAUTION] 
+> Sharing Signal data with a remote LLM defeats the strict security of Signal. Best to only use this with local LLMs!
 
 ## Install
 
@@ -48,15 +44,6 @@ Options for all commands: `--json` (`-j`), `--verbose` (`-v`, timings on stderr)
 Times shown and filtered are `sent_at`; Signal's `received_at` is a counter and is far off for older messages.
 
 Environment: `SIGNAL_DATA_DIR` (default `~/Library/Application Support/Signal`, Linux `$XDG_CONFIG_HOME/Signal`); `SIGNAL_DB_KEY` (hex key, skips the keychain).
-
-## Claude Code
-
-Put `sq` on your PATH and add to `~/.claude/CLAUDE.md`:
-
-```
-For Signal questions, use the `sq` CLI (chats / read / search; see `sq -h`).
-Run `sq chats <name>` first to find the right chat, then `sq read --chat ... --since ...`.
-```
 
 ## Measurements
 
